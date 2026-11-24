@@ -1,0 +1,17 @@
+# Python sanal ortamı ve önbellek
+.venv/
+__pycache__/
+*.pyc
+
+# Kurulumda otomatik üretilir (sistem_prompt.txt + ayarlar.json'dan)
+Modelfile
+
+# Doküman indeksi (dokümanlardan yeniden oluşturulur)
+veri/
+
+# Kişisel / kurumsal dokümanlar repoya girmesin; yalnızca açıklama dosyası kalsın
+dokumanlar/*
+!dokumanlar/BENI_OKU.md
+
+# macOS
+.DS_Store

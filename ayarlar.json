@@ -1,0 +1,8 @@
+{
+  "base_model": "gemma4:e4b-it-qat",
+  "chat_model": "halk-sagligi",
+  "embed_model": "bge-m3",
+  "port": 8765,
+  "top_k": 5,
+  "min_score": 0.45
+}

@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 430" width="960" height="430" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#10b981"/><stop offset="1" stop-color="#0e7490"/></linearGradient>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#5b6b65"/></marker>
+    <marker id="arg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#0b8a68"/></marker>
+  </defs>
+  <rect width="960" height="430" rx="20" fill="#fbfcfc"/>
+  <rect x="0.5" y="0.5" width="959" height="429" rx="20" fill="none" stroke="#e4eae7"/>
+
+  <!-- Bilgisayar sınırı -->
+  <rect x="16" y="16" width="928" height="340" rx="16" fill="none" stroke="#b7c6c0" stroke-dasharray="6 6"/>
+  <rect x="34" y="6" width="258" height="22" rx="11" fill="#fbfcfc"/>
+  <text x="46" y="22" font-size="12.5" font-weight="600" fill="#5b6b65">🔒 Tamamen bu bilgisayarda · internet yok</text>
+
+  <!-- Web arayüzü -->
+  <rect x="40" y="58" width="200" height="118" rx="14" fill="#fff" stroke="#d3ddd9"/>
+  <rect x="58" y="76" width="30" height="30" rx="9" fill="url(#g)"/>
+  <path d="M70 82h6v6h6v6h-6v6h-6v-6h-6v-6h6z" fill="#fff"/>
+  <text x="98" y="97" font-size="15" font-weight="700" fill="#0f1c18">Web arayüzü</text>
+  <text x="58" y="130" font-size="12.5" fill="#5b6b65">arayuz.html</text>
+  <text x="58" y="150" font-size="12.5" fill="#5b6b65">Tarayıcıda sohbet</text>
+
+  <!-- RAG sunucusu -->
+  <rect x="340" y="58" width="250" height="118" rx="14" fill="#fff" stroke="#0b8a68" stroke-width="1.5"/>
+  <text x="360" y="92" font-size="15" font-weight="700" fill="#0f1c18">RAG sunucusu</text>
+  <text x="360" y="118" font-size="12.5" fill="#5b6b65">app.py · localhost:8765</text>
+  <text x="360" y="138" font-size="12.5" fill="#5b6b65">Soruyu alır, dokümanlarda arar,</text>
+  <text x="360" y="156" font-size="12.5" fill="#5b6b65">bulunanları modele iletir</text>
+
+  <!-- Ollama -->
+  <rect x="680" y="40" width="244" height="296" rx="14" fill="#e6f6f0" stroke="#a7dcc8"/>
+  <text x="700" y="68" font-size="15" font-weight="700" fill="#076149">Ollama</text>
+  <text x="764" y="68" font-size="12.5" fill="#3d7a66">localhost:11434</text>
+  <rect x="698" y="84" width="208" height="112" rx="12" fill="#fff" stroke="#c6e6da"/>
+  <text x="714" y="110" font-size="14" font-weight="700" fill="#0f1c18">halk-sagligi</text>
+  <text x="714" y="132" font-size="12.5" fill="#5b6b65">Gemma 4 E4B (QAT) · 6,1 GB</text>
+  <text x="714" y="152" font-size="12.5" fill="#5b6b65">+ sistem_prompt.txt</text>
+  <text x="714" y="172" font-size="12.5" fill="#5b6b65">Cevap üretir (akış hâlinde)</text>
+  <rect x="698" y="210" width="208" height="108" rx="12" fill="#fff" stroke="#c6e6da"/>
+  <text x="714" y="236" font-size="14" font-weight="700" fill="#0f1c18">bge-m3</text>
+  <text x="714" y="258" font-size="12.5" fill="#5b6b65">Çok dilli embedding · 1,2 GB</text>
+  <text x="714" y="278" font-size="12.5" fill="#5b6b65">Metni anlam vektörüne</text>
+  <text x="714" y="296" font-size="12.5" fill="#5b6b65">dönüştürür</text>
+
+  <!-- Dokümanlar -->
+  <rect x="40" y="226" width="200" height="104" rx="14" fill="#fff" stroke="#d3ddd9"/>
+  <text x="58" y="258" font-size="15" font-weight="700" fill="#0f1c18">Dokümanlar</text>
+  <text x="58" y="284" font-size="12.5" fill="#5b6b65">dokumanlar/</text>
+  <text x="58" y="304" font-size="12.5" fill="#5b6b65">PDF · DOCX · TXT · MD</text>
+
+  <!-- İndeks -->
+  <rect x="340" y="226" width="250" height="104" rx="14" fill="#fff" stroke="#d3ddd9"/>
+  <text x="360" y="258" font-size="15" font-weight="700" fill="#0f1c18">Vektör indeksi</text>
+  <text x="360" y="284" font-size="12.5" fill="#5b6b65">veri/indeks.json</text>
+  <text x="360" y="304" font-size="12.5" fill="#5b6b65">~1200 karakterlik parçalar</text>
+
+  <!-- Oklar -->
+  <line x1="240" y1="100" x2="336" y2="100" stroke="#5b6b65" stroke-width="1.6" marker-end="url(#ar)"/>
+  <text x="288" y="92" font-size="11.5" fill="#5b6b65" text-anchor="middle">① soru</text>
+  <line x1="340" y1="140" x2="244" y2="140" stroke="#0b8a68" stroke-width="1.6" marker-end="url(#arg)"/>
+  <text x="288" y="160" font-size="11.5" fill="#0b8a68" text-anchor="middle">④ cevap</text>
+
+  <line x1="465" y1="176" x2="465" y2="222" stroke="#5b6b65" stroke-width="1.6" marker-start="url(#ar)" marker-end="url(#ar)"/>
+  <text x="474" y="204" font-size="11.5" fill="#5b6b65">② benzer parçaları bul</text>
+
+  <line x1="590" y1="100" x2="694" y2="120" stroke="#5b6b65" stroke-width="1.6" marker-end="url(#ar)"/>
+  <text x="633" y="90" font-size="11.5" fill="#5b6b65" text-anchor="middle">③ soru + kaynak</text>
+  <line x1="694" y1="150" x2="594" y2="140" stroke="#0b8a68" stroke-width="1.6" marker-end="url(#arg)"/>
+
+  <path d="M590 290 C 640 290, 650 262, 694 262" fill="none" stroke="#5b6b65" stroke-width="1.6" stroke-dasharray="4 4" marker-end="url(#ar)"/>
+  <text x="640" y="310" font-size="11.5" fill="#5b6b65" text-anchor="middle">vektörleştir</text>
+
+  <line x1="240" y1="278" x2="336" y2="278" stroke="#5b6b65" stroke-width="1.6" stroke-dasharray="4 4" marker-end="url(#ar)"/>
+  <text x="288" y="270" font-size="11.5" fill="#5b6b65" text-anchor="middle">parçala</text>
+
+  <!-- Alt açıklama -->
+  <text x="40" y="386" font-size="13" font-weight="700" fill="#0f1c18">Bir soru nasıl cevaplanır?</text>
+  <text x="40" y="410" font-size="12.5" fill="#3d4d47">① Soru sorulur  →  ② bge-m3 ile en ilgili 5 doküman parçası bulunur  →  ③ parçalar soruyla birlikte modele verilir  →  ④ cevap kaynaklarıyla akış hâlinde gelir</text>
+</svg>
