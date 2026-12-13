@@ -41,20 +41,27 @@ Model ve dokümanlar sizin bilgisayarınızda çalışır; hiçbir bulut yapay z
 | 📎 **Fotoğraf ve dosya ekleme** | Sohbete fotoğraf (ilaç kutusu, broşür vb.) ya da belge eklenebilir; model fotoğrafı okur, belgeyi tarar ve ona göre cevaplar. |
 | 🙈 **Kullanıcı yalnızca adları görür** | Sohbet sayfasındaki "Bilgi kaynakları" listesi yalnızca doküman adlarını gösterir. İçerik, indirme ve silme yalnızca yöneticidedir. |
 | 🔢 **Token tabanlı parçalama** | Dokümanlar karakterle değil bge-m3 tokenizer'ıyla ölçülerek 320 token'lık, 50 token örtüşen parçalara bölünür; modele giden bağlam token bütçesiyle hesaplanır. |
-| 🚨 **Acil durum algılama** | Göğüs ağrısı, nefes darlığı, zehirlenme gibi ifadeler kodla yakalanır; cevap "112'yi arayın" bandıyla ve arama düğmesiyle başlar. |
-| ♿ **Erişilebilir** | Klavyeyle tam kullanım, ekran okuyucu duyuruları, büyük yazı, yüksek kontrast ve az hareket seçenekleri, açık/koyu tema, mobil uyum. |
+| 🚨 **Acil durum yönlendirme** | Sohbette tehlikeli bir durum geçerse kodla yakalanır ve türüne göre yönlendirilir: acil belirtilerde (göğüs ağrısı, nefes darlığı…) "112'yi ara" uyarısı, zehirlenmede 112 ile birlikte 114 Zehir Danışma, kendine zarar verme düşüncesinde alarm yerine destekleyici bir mesaj ve 112. |
+| ♿ **Erişilebilir** | Klavyeyle tam kullanım, ekran okuyucu duyuruları, iki temada da WCAG AA metin kontrastı, açık/koyu tema, mobil uyum. |
+| 🏥 **Halk sağlığı kimliği** | Logo: toplumu ve haneyi simgeleyen çatı altında Asklepios asası (tıbbın evrensel simgesi). Cevaplardaki ifadeler numaralı dipnotlarla alttaki kaynağa bağlanır. |
 | 💸 **Ücretsiz** | Model (Gemma 4), Ollama, Gmail SMTP (günde 500 e-posta), Google girişi ve Cloudflare Tunnel ücretsizdir. |
 
 ## Ekran görüntüleri
 
 <table>
   <tr>
-    <td width="66%"><img src="docs/gorseller/sohbet.png" alt="Sohbet: kaynakla doğrulanmış cevap ve acil durum uyarısı"></td>
-    <td width="34%"><img src="docs/gorseller/mobil.png" alt="Mobil görünüm, koyu tema"></td>
+    <td width="66%"><img src="docs/gorseller/sohbet.png" alt="Soru ve kaynakla doğrulanmış yanıt"></td>
+    <td width="34%"><img src="docs/gorseller/mobil.png" alt="Mobil görünüm"></td>
   </tr>
   <tr>
-    <td align="center"><b>Sohbet</b>: kaynakla doğrulanmış cevap, acil durum bandı, genel bilgi etiketi</td>
-    <td align="center"><b>Mobil</b>, koyu tema</td>
+    <td align="center"><b>Sohbet</b>: doğrulama etiketi, numaralı kaynak dipnotları</td>
+    <td align="center"><b>Mobil</b></td>
+  </tr>
+  <tr>
+    <td colspan="2"><img src="docs/gorseller/sohbet-koyu.png" alt="Koyu tema: acil durum uyarısı ve genel bilgi etiketi"></td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2"><b>Koyu tema</b>: acil durum uyarısı ve "Genel bilgi" etiketi</td>
   </tr>
   <tr>
     <td><img src="docs/gorseller/panel-genel.png" alt="Yönetim paneli genel bakış"></td>
@@ -206,7 +213,7 @@ Halk-Sagligi-AI-Asistani/
 │   ├── llm.py           # Ollama istemcisi
 │   ├── sohbet.py        # Ekler, bağlam ve token bütçesi, kaynak etiketleri
 │   └── denetim.py       # Acil durum algılama ve cevap doğrulama
-├── web/                 # Sohbet ve yönetim paneli (HTML/CSS/JS), logo
+├── web/                 # Sohbet ve yönetim paneli (HTML/CSS/JS), logo (logo.svg)
 ├── sistem_prompt.txt    # Asistanın rolü, doğruluk ve güvenlik kuralları (her soruda okunur)
 ├── ayarlar.json         # Sunucu adresi/portu ve kurulumda indirilecek modeller
 ├── requirements.txt     # Python bağımlılıkları

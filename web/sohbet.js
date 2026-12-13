@@ -4,6 +4,8 @@
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 const ICONS = {
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+  moon: '<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>',
   check: '<path d="M20 6 9 17l-5-5"/>',
   warn: '<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0zM12 9v4M12 17h.01"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/>',
@@ -52,36 +54,49 @@ const save = () => store.set(chatKey(), chats.slice(0, 100));
 const current = () => chats.find(c => c.id === currentId);
 const loadChats = () => { chats = store.get(chatKey(), []); currentId = null; };
 
-/* ---------- Görünüm tercihleri ---------- */
-let prefs = Object.assign({ theme: 'auto', font: 'normal', contrast: false, motion: false }, store.get('hs.prefs', {}));
-function applyPrefs() {
-  const root = document.documentElement;
-  if (prefs.theme === 'auto') root.removeAttribute('data-theme'); else root.dataset.theme = prefs.theme;
-  if (prefs.font === 'normal') root.removeAttribute('data-font'); else root.dataset.font = prefs.font;
-  if (prefs.contrast) root.dataset.contrast = 'yuksek'; else root.removeAttribute('data-contrast');
-  if (prefs.motion) root.dataset.motion = 'az'; else root.removeAttribute('data-motion');
-  document.querySelectorAll('input[name="theme"]').forEach(i => { i.checked = i.value === prefs.theme; });
-  document.querySelectorAll('input[name="font"]').forEach(i => { i.checked = i.value === prefs.font; });
-  $('prefContrast').checked = prefs.contrast; $('prefMotion').checked = prefs.motion;
+/* ---------- Tema: yalnızca açık / koyu ---------- */
+const darkMQ = matchMedia('(prefers-color-scheme: dark)');
+const reduceMQ = matchMedia('(prefers-reduced-motion: reduce)');
+let prefs = store.get('hs.prefs', {});
+const effectiveTheme = () => prefs.theme === 'light' || prefs.theme === 'dark' ? prefs.theme : (darkMQ.matches ? 'dark' : 'light');
+function applyTheme() {
+  const t = effectiveTheme(), b = $('themeBtn'), label = t === 'dark' ? 'Açık temaya geç' : 'Koyu temaya geç';
+  document.documentElement.dataset.theme = t;
+  b.innerHTML = I(t === 'dark' ? 'sun' : 'moon'); b.setAttribute('aria-label', label); b.title = label;
 }
-function setPref(k, v) { prefs[k] = v; store.set('hs.prefs', prefs); applyPrefs(); }
-document.querySelectorAll('input[name="theme"]').forEach(i => i.addEventListener('change', () => setPref('theme', i.value)));
-document.querySelectorAll('input[name="font"]').forEach(i => i.addEventListener('change', () => setPref('font', i.value)));
-$('prefContrast').addEventListener('change', e => setPref('contrast', e.target.checked));
-$('prefMotion').addEventListener('change', e => setPref('motion', e.target.checked));
+$('themeBtn').addEventListener('click', () => { prefs = { theme: effectiveTheme() === 'dark' ? 'light' : 'dark' }; store.set('hs.prefs', prefs); applyTheme(); });
+darkMQ.addEventListener('change', () => { if (!prefs.theme || prefs.theme === 'auto') applyTheme(); });
 
 /* ---------- Markdown (önce kaçış, sonra biçim: XSS'e karşı güvenli) ---------- */
+// [Kaynak: ...] etiketleri, alttaki numaralı kaynak listesine bağlanan dipnotlara dönüşür
+let CITE = { list: [], id: 'x' };
+function citeRef(label) {
+  const n = CITE.list.findIndex(s => label.startsWith(esc(s.name)) || label.includes(esc(s.name)));
+  if (n < 0) return `<span class="cite"><span class="sr-only">Kaynak: </span>${label}</span>`;
+  return `<sup class="fn"><a href="#ref-${CITE.id}-${n + 1}" aria-label="Kaynak ${n + 1}: ${esc(CITE.list[n].name)}">${n + 1}</a></sup>`;
+}
 function inline(s) {
   return esc(s)
     .replace(/`([^`]+)`/g, '<code>$1</code>')
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
     .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, '$1<em>$2</em>')
-    .replace(/\[Kaynak:\s*([^\]]+)\]/g, '<span class="cite"><span class="sr-only">Kaynak: </span>$1</span>')
+    .replace(/\s*\[Kaynak:\s*([^\]]+)\]/g, (_, l) => citeRef(l.trim()))
     .replace(/^Genel bilgi olarak:/i, '<span class="general-sep">Genel bilgi olarak:</span>');
 }
 const EMERGENCY_RE = /^bu bir acil durum olabilir/i;
-const emergencyHTML = (text) => `<div class="emergency" role="alert">${I('warn')}<span>${esc(text || "Bu bir acil durum olabilir: hemen 112'yi arayın.")}</span>
-  <a href="tel:112">${I('phone', 'icon-sm')}112'yi ara</a></div>`;
+// Acil durum bandı: türü sunucu belirler (acil | zehir | ruh)
+let EMK = 'acil';
+const EMERGENCY_TEXT = {
+  acil: "Bu bir acil durum olabilir: hemen 112'yi arayın.",
+  zehir: "Zehirlenme şüphesi: hemen 112'yi arayın. Ulusal Zehir Danışma Merkezi 114'tür.",
+  ruh: "Yalnız değilsiniz. Kendinizi ya da bir başkasını tehlikede hissediyorsanız hemen 112'yi arayın.",
+};
+const emergencyHTML = (text) => {
+  const kind = EMERGENCY_TEXT[EMK] ? EMK : 'acil';
+  const call = (n, label) => `<a href="tel:${n}">${I('phone', 'icon-sm')}${label}</a>`;
+  return `<div class="emergency${kind === 'ruh' ? ' support' : ''}" role="alert">${I(kind === 'ruh' ? 'info' : 'warn')}<span>${esc(kind === 'acil' && text ? text : EMERGENCY_TEXT[kind])}</span>
+  <span class="calls">${call(112, "112'yi ara")}${kind === 'zehir' ? call(114, "114 Zehir Danışma") : ''}</span></div>`;
+};
 function md(src) {
   const lines = String(src).replace(/\r/g, '').split('\n');
   let h = '', list = null, para = [], tbl = [];
@@ -148,7 +163,7 @@ const SUGGEST = [
 function welcomeHTML() {
   const name = me.user && me.user.name && me.user.role !== 'admin' ? ', ' + esc(me.user.name.split(' ')[0]) : '';
   return `<section class="welcome" aria-labelledby="welcomeTitle">
-    <img src="/static/logo.svg" alt="">
+    <img src="/static/logo.svg?v=3" alt="">
     <h2 id="welcomeTitle">Merhaba${name}. Size nasıl yardımcı olabilirim?</h2>
     <p>Sorularınızı kurum dokümanlarına dayanarak, kaynağını göstererek cevaplarım. Cevaplar otomatik olarak kaynaklarla karşılaştırılır.</p>
     <ul class="suggest">${SUGGEST.map(([cat, q]) => `<li><button type="button" data-q="${esc(q)}"><small>${cat}</small>${esc(q)}</button></li>`).join('')}</ul>
@@ -174,9 +189,9 @@ function checksHTML(m) {
   const issues = (v.issues || []).length ? `<ul class="issues" aria-label="Doğrulanamayan ifadeler">${v.issues.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : '';
   return `<div class="checks"><span class="badge ${cls}" title="${esc(tip)}">${I(ic, 'icon-sm')}${label}</span>${tip && v.status !== 'ok' ? `<span class="hint">${esc(tip)}</span>` : ''}</div>${issues}`;
 }
-function sourcesHTML(m) {
+function sourcesHTML(m, id) {
   const s = m.sources || []; if (!s.length) return '';
-  return `<ul class="sources" aria-label="Kullanılan kaynaklar">${s.map(x => `<li class="src">${I('file', 'icon-sm')}<span>${esc(x.name)}</span>${x.where ? `<em>${esc(x.where)}</em>` : ''}</li>`).join('')}</ul>`;
+  return `<ol class="sources" aria-label="Kullanılan kaynaklar">${s.map((x, k) => `<li class="src" id="ref-${id}-${k + 1}"><b class="n" aria-hidden="true">${k + 1}</b><span>${esc(x.name)}</span>${x.where ? `<em>${esc(x.where)}</em>` : ''}</li>`).join('')}</ol>`;
 }
 function actionsHTML(m, isLast) {
   const meta = [m.ms ? (m.ms / 1000).toFixed(1) + ' sn' : '', m.stopped ? 'durduruldu' : ''].filter(Boolean).join(' · ');
@@ -184,14 +199,16 @@ function actionsHTML(m, isLast) {
     (isLast ? `<button class="icon-btn" data-act="redo" aria-label="Cevabı yeniden oluştur" title="Yeniden oluştur">${I('redo', 'icon-sm')}</button>` : '') +
     (meta ? `<span class="meta">${meta}</span>` : '') + '</div>';
 }
-function botBody(m) {
+function botBody(m, id) {
+  CITE = { list: m.sources || [], id };
+  EMK = typeof m.emergency === 'string' ? m.emergency : 'acil';
   const banner = m.emergency && !EMERGENCY_RE.test((m.content || '').trim().replace(/\*/g, '')) ? emergencyHTML() : '';
   return banner + `<div class="md">${md(m.content || '')}</div>`;
 }
 function botHTML(m, i, isLast) {
-  return `<div class="msg msg-bot" data-i="${i}"><img src="/static/logo.svg" alt=""><div class="content">
-    <h3 class="sr-only">Asistan</h3><div class="body">${botBody(m)}</div>
-    <div class="foot">${checksHTML(m)}${sourcesHTML(m)}${actionsHTML(m, isLast)}</div></div></div>`;
+  return `<div class="msg msg-bot" data-i="${i}"><img src="/static/logo.svg?v=3" alt=""><div class="content">
+    <h3 class="sr-only">Asistan</h3><div class="body">${botBody(m, 'm' + i)}</div>
+    <div class="foot">${checksHTML(m)}${sourcesHTML(m, 'm' + i)}${actionsHTML(m, isLast)}</div></div></div>`;
 }
 function renderThread() {
   const c = current();
@@ -239,7 +256,7 @@ async function generate(c) {
   const m = { role: 'assistant', content: '', sources: [], mode: '', verify: null, emergency: false };
   const wrap = document.createElement('div');
   wrap.className = 'msg msg-bot';
-  wrap.innerHTML = `<img src="/static/logo.svg" alt=""><div class="content"><h3 class="sr-only">Asistan</h3>
+  wrap.innerHTML = `<img src="/static/logo.svg?v=3" alt=""><div class="content"><h3 class="sr-only">Asistan</h3>
     <div class="body"><div class="status-line"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span><span data-phase>Kaynaklar taranıyor</span><span data-elapsed></span></div></div><div class="foot"></div></div>`;
   $('thread').querySelectorAll('[data-act="redo"]').forEach(b => b.remove());
   $('thread').appendChild(wrap); scrollBottom(true);
@@ -248,7 +265,7 @@ async function generate(c) {
   timer = setInterval(() => { const el = wrap.querySelector('[data-elapsed]'); if (el) el.textContent = '· ' + Math.round((performance.now() - t0) / 1000) + ' sn'; }, 1000);
   setBusy(true); controller = new AbortController(); announce('Cevap hazırlanıyor');
   let failed = null, raf = 0;
-  const paint = () => { raf = 0; const stick = nearBottom(); body.innerHTML = withCaret(botBody(m)); if (stick) scrollBottom(false); };
+  const paint = () => { raf = 0; const stick = nearBottom(); body.innerHTML = withCaret(botBody(m, 'live')); if (stick) scrollBottom(false); };
   try {
     const r = await fetch('/api/chat', {
       method: 'POST', headers: { 'Content-Type': 'application/json', 'X-HS': '1' }, signal: controller.signal,
@@ -265,7 +282,7 @@ async function generate(c) {
       for (const l of lines) {
         if (!l) continue; const p = JSON.parse(l);
         if (p.sources && !p.done) {
-          m.sources = p.sources; m.mode = p.mode; m.emergency = !!p.emergency;
+          m.sources = p.sources; m.mode = p.mode; m.emergency = p.emergency || false;
           phase(p.sources.length ? `${p.sources.length} kaynakta bilgi bulundu, cevap yazılıyor`
             : p.mode === 'genel' ? 'Kurum dokümanlarında bulunamadı, genel bilgiyle yazılıyor' : 'Cevap yazılıyor');
         }
@@ -273,7 +290,7 @@ async function generate(c) {
         if (p.t) { m.content += p.t; if (!raf) raf = requestAnimationFrame(paint); }
         if (p.replace !== undefined) { m.content = p.replace; if (!raf) raf = requestAnimationFrame(paint); }
         if (p.phase === 'verifying') {
-          m.verifying = true; cancelAnimationFrame(raf); raf = 0; body.innerHTML = botBody(m); foot.innerHTML = checksHTML(m);
+          m.verifying = true; cancelAnimationFrame(raf); raf = 0; body.innerHTML = botBody(m, 'live'); foot.innerHTML = checksHTML(m);
           announce('Cevap yazıldı, kaynaklarla doğrulanıyor');
         }
         if (p.error) throw new Error(p.error);
@@ -300,8 +317,8 @@ async function generate(c) {
   delete m.verifying;
   c.messages.push(m); c.updated = Date.now(); save();
   wrap.dataset.i = c.messages.length - 1;
-  body.innerHTML = botBody(m);
-  foot.innerHTML = checksHTML(m) + sourcesHTML(m) + actionsHTML(m, true);
+  body.innerHTML = botBody(m, 'live');
+  foot.innerHTML = checksHTML(m) + sourcesHTML(m, 'live') + actionsHTML(m, true);
   const vs = m.verify && VERIFY[m.verify.status];
   announce('Cevap hazır.' + (vs ? ' ' + vs[2] + '.' : ''));
   renderHistory();
@@ -317,7 +334,7 @@ function setBusy(b) {
 /* ---------- Kaydırma ---------- */
 const sc = $('scroller');
 const nearBottom = () => sc.scrollHeight - sc.scrollTop - sc.clientHeight < 120;
-function scrollBottom(smooth) { sc.style.scrollBehavior = smooth && !prefs.motion ? 'smooth' : 'auto'; sc.scrollTop = sc.scrollHeight; }
+function scrollBottom(smooth) { sc.style.scrollBehavior = smooth && !reduceMQ.matches ? 'smooth' : 'auto'; sc.scrollTop = sc.scrollHeight; }
 function updateScroll() { document.querySelector('.top').classList.toggle('scrolled', sc.scrollTop > 4); $('toBottom').hidden = nearBottom() || !current(); }
 sc.addEventListener('scroll', updateScroll, { passive: true });
 $('toBottom').addEventListener('click', () => scrollBottom(true));
@@ -396,7 +413,6 @@ document.querySelectorAll('dialog').forEach(d => {
   d.querySelectorAll('[data-close]').forEach(b => b.addEventListener('click', () => d.close()));
   d.addEventListener('cancel', (e) => { if (d.dataset.locked) e.preventDefault(); });
 });
-$('prefsBtn').addEventListener('click', () => { closeSide(); $('prefsDlg').showModal(); });
 $('docsBtn').addEventListener('click', () => { closeSide(); loadDocs(); $('docsDlg').showModal(); });
 
 /* ---------- Bilgi kaynakları (yalnızca adlar) ---------- */
@@ -512,7 +528,7 @@ async function loadMe() {
 }
 function renderAll() { renderAccount(); renderHistory(); renderThread(); setBusy(false); }
 (async function init() {
-  applyPrefs(); setBusy(false);
+  applyTheme(); setBusy(false);
   if (/Mac|iPhone|iPad/.test(navigator.platform)) document.querySelector('#newChat kbd').textContent = '⌘K';
   await loadMe(); loadChats(); renderAll(); loadDocs();
   const params = new URLSearchParams(location.search);

@@ -130,6 +130,10 @@ class DenetimTest(unittest.TestCase):
         self.assertTrue(denetim.is_emergency("Artık yaşamak istemiyorum"))
         self.assertFalse(denetim.is_emergency("Ateşim dinmedi, grip aşısı ne zaman olunur?"))
         self.assertFalse(denetim.is_emergency("Çok yorgunum"))
+        self.assertEqual(denetim.emergency_kind("Çocuk çamaşır suyu içti"), "zehir")
+        self.assertEqual(denetim.emergency_kind("Artık yaşamak istemiyorum"), "ruh")
+        self.assertEqual(denetim.emergency_kind("Annem nefes alamıyor"), "acil")
+        self.assertIsNone(denetim.emergency_kind("Kızamık aşısı kaç doz?"))
 
     def test_citation_check(self):
         ok = "KKK 2 dozdur [Kaynak: asi.docx, Aşı Takvimi]."

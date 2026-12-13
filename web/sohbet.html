@@ -6,7 +6,7 @@
 <title>Halk Sağlığı Asistanı</title>
 <meta name="description" content="Kurum dokümanlarına dayalı, kaynak gösteren halk sağlığı asistanı.">
 <meta name="theme-color" content="#0f766e">
-<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/static/favicon.svg?v=3" type="image/svg+xml">
 <link rel="stylesheet" href="/static/ortak.css">
 <link rel="stylesheet" href="/static/sohbet.css">
 <script src="/static/sohbet.js" defer></script>
@@ -17,7 +17,7 @@
 <div class="app">
   <aside class="side" id="side" aria-label="Kenar menüsü">
     <div class="brand">
-      <img src="/static/logo.svg" alt="" width="34" height="34">
+      <img src="/static/logo.svg?v=3" alt="" width="34" height="34">
       <div class="brand-text"><strong>Halk Sağlığı</strong><span>Asistanı</span></div>
       <button class="icon-btn only-mobile" id="sideClose" aria-label="Menüyü kapat">
         <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
@@ -42,10 +42,6 @@
         <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
         <span>Bilgi kaynakları</span><span class="count" id="docCount">0</span>
       </button>
-      <button class="side-link" id="prefsBtn">
-        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v18M3 12h18" opacity=".0"/><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/></svg>
-        <span>Görünüm ve erişilebilirlik</span>
-      </button>
       <div class="account" id="account"></div>
     </div>
   </aside>
@@ -58,6 +54,7 @@
       </button>
       <h1 class="top-title" id="topTitle">Yeni sohbet</h1>
       <div class="top-actions" id="topActions"></div>
+      <button class="icon-btn" id="themeBtn" aria-label="Koyu temaya geç" title="Koyu temaya geç"></button>
     </header>
 
     <div class="scroller" id="scroller">
@@ -94,7 +91,7 @@
 <dialog class="modal" id="loginDlg" aria-labelledby="loginTitle">
   <div class="modal-head">
     <div>
-      <img src="/static/logo.svg" alt="" width="44" height="44" class="login-logo">
+      <img src="/static/logo.svg?v=3" alt="" width="44" height="44" class="login-logo">
       <h2 id="loginTitle">Halk Sağlığı Asistanı'na hoş geldiniz</h2>
       <p id="loginSub">Sohbetlerinizi saklamak, dosya ve fotoğraf ekleyebilmek için giriş yapın.</p>
     </div>
@@ -119,36 +116,6 @@
   <div class="modal-body">
     <ul class="doc-list" id="docList"></ul>
     <p class="hint doc-note">Doküman içerikleri yalnızca yöneticiler tarafından görüntülenebilir ve yönetilebilir.</p>
-  </div>
-</dialog>
-
-<!-- Görünüm ve erişilebilirlik -->
-<dialog class="modal" id="prefsDlg" aria-labelledby="prefsTitle">
-  <div class="modal-head">
-    <div><h2 id="prefsTitle">Görünüm ve erişilebilirlik</h2><p>Tercihleriniz bu tarayıcıda saklanır.</p></div>
-    <button class="icon-btn" data-close aria-label="Kapat">
-      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
-    </button>
-  </div>
-  <div class="modal-body">
-    <fieldset>
-      <legend>Tema</legend>
-      <div class="seg">
-        <label><input type="radio" name="theme" value="auto"><span>Sistem</span></label>
-        <label><input type="radio" name="theme" value="light"><span>Açık</span></label>
-        <label><input type="radio" name="theme" value="dark"><span>Koyu</span></label>
-      </div>
-    </fieldset>
-    <fieldset>
-      <legend>Yazı boyutu</legend>
-      <div class="seg">
-        <label><input type="radio" name="font" value="normal"><span>Normal</span></label>
-        <label><input type="radio" name="font" value="buyuk"><span>Büyük</span></label>
-        <label><input type="radio" name="font" value="cok-buyuk"><span>Çok büyük</span></label>
-      </div>
-    </fieldset>
-    <label class="check"><input type="checkbox" id="prefContrast"><span>Yüksek kontrast<small>Soluk metinleri ve kenarlıkları belirginleştirir.</small></span></label>
-    <label class="check"><input type="checkbox" id="prefMotion"><span>Hareketleri azalt<small>Animasyonları ve kayma efektlerini kapatır.</small></span></label>
   </div>
 </dialog>
 

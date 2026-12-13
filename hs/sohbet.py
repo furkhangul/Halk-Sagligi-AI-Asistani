@@ -181,7 +181,7 @@ def prepare(raw_history, owner, allow_attachments):
         queries.append((question + "\n" + t[:600]).strip())
     hits = rag.search(queries) if (rag.has_docs() and queries) else []
 
-    emergency = denetim.is_emergency(question)
+    emergency = denetim.emergency_kind(question) or False
     system = ayarlar.system_prompt() + (STRICT_ADDENDUM if strict else "")
 
     if hits:
@@ -220,10 +220,10 @@ def prepare(raw_history, owner, allow_attachments):
             content = "\n\n---\n".join(ctx_parts) + "\n\n---\nKULLANICI SORUSU: " + q_text
         else:
             content = q_text
-        if mode == "genel":
+        if mode == "genel" and emergency != "ruh":  # kriz anında "genel bilgi" girişi yapılmaz
             content += NO_DOC_NOTE
         if emergency:
-            content += "\n\n(Sistem notu: Bu mesajda acil durum belirtisi olabilir. Cevabına \"%s\" cümlesiyle başla.)" % denetim.EMERGENCY_LINE
+            content += "\n\n(Sistem notu: %s)" % denetim.EMERGENCY_NOTES[emergency]
         need = tokenlar.count_chat(content) + sum(a["tokens"] for a in last_atts if a["kind"] == "image")
         if need <= budget or len(hits_used) <= 1:
             break

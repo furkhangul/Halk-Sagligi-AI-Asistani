@@ -10,6 +10,8 @@ const ICONS = {
   gear: '<circle cx="12" cy="12" r="3"/><path d="M12 1v3M12 20v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M1 12h3M20 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/>',
   key: '<circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6M15.5 7.5l3 3L22 7l-3-3"/>',
   chat: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+  moon: '<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>',
   logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>',
   upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/>',
   redo: '<path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/>',
@@ -46,15 +48,19 @@ const fmtSize = b => !b ? '—' : b < 1048576 ? Math.max(1, Math.round(b / 1024)
 const fmtNum = n => (n || 0).toLocaleString('tr-TR');
 const fmtDate = ts => ts ? new Date(ts * 1000).toLocaleDateString('tr-TR') : '—';
 
-// Sohbet sayfasındaki görünüm tercihleri panelde de geçerli
-(function applyPrefs() {
-  let p = {}; try { p = JSON.parse(localStorage.getItem('hs.prefs') || '{}'); } catch { /* yok */ }
-  const r = document.documentElement;
-  if (p.theme && p.theme !== 'auto') r.dataset.theme = p.theme;
-  if (p.font && p.font !== 'normal') r.dataset.font = p.font;
-  if (p.contrast) r.dataset.contrast = 'yuksek';
-  if (p.motion) r.dataset.motion = 'az';
-})();
+// Tema: sohbet sayfasıyla ortak (yalnızca açık / koyu)
+const themePref = () => { try { return JSON.parse(localStorage.getItem('hs.prefs') || '{}').theme; } catch { return null; } };
+const effTheme = () => { const t = themePref(); return t === 'light' || t === 'dark' ? t : (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'); };
+function applyTheme() {
+  const t = effTheme(); document.documentElement.dataset.theme = t;
+  const b = document.getElementById('themeBtn');
+  if (b) b.innerHTML = (t === 'dark' ? I('sun') + 'Açık tema' : I('moon') + 'Koyu tema');
+}
+function toggleTheme() {
+  try { localStorage.setItem('hs.prefs', JSON.stringify({ theme: effTheme() === 'dark' ? 'light' : 'dark' })); } catch { /* */ }
+  applyTheme();
+}
+applyTheme();
 
 document.querySelectorAll('dialog').forEach(d => {
   d.addEventListener('click', e => { if (e.target === d) d.close(); });
@@ -74,7 +80,7 @@ function confirmBox(text, yes = 'Sil') {
 function renderLogin(error) {
   document.title = 'Yönetici girişi · Halk Sağlığı Asistanı';
   $('app').innerHTML = `<main class="center" id="main"><div class="card auth-card">
-    <img src="/static/logo.svg" alt="" width="48" height="48">
+    <img src="/static/logo.svg?v=3" alt="" width="48" height="48">
     <h1>Yönetici girişi</h1><p>Halk Sağlığı Asistanı yönetim paneli</p>
     ${error ? `<div class="alert alert-danger" role="alert">${I('warn')}<span>${esc(error)}</span></div>` : ''}
     <form id="loginForm" novalidate>
@@ -112,7 +118,7 @@ function bindPasswordForm(onDone) {
 }
 function renderChangePassword(forced) {
   $('app').innerHTML = `<main class="center" id="main"><div class="card auth-card">
-    <img src="/static/logo.svg" alt="" width="48" height="48">
+    <img src="/static/logo.svg?v=3" alt="" width="48" height="48">
     <h1>Yeni şifre belirleyin</h1>
     <div class="alert alert-warn">${I('warn')}<span>Varsayılan şifre (admin) ile devam edilemez. Sistem internete açık olduğu için güçlü bir şifre belirlemeniz gerekiyor.</span></div>
     ${passwordForm(true)}</div></main>`;
@@ -128,11 +134,12 @@ const PAGES = [
 function renderShell() {
   $('app').innerHTML = `<div class="shell">
     <nav class="nav" aria-label="Yönetim menüsü">
-      <div class="brand"><img src="/static/logo.svg" alt="" width="32" height="32"><div><strong>Halk Sağlığı</strong><span>Yönetim paneli</span></div></div>
+      <div class="brand"><img src="/static/logo.svg?v=3" alt="" width="32" height="32"><div><strong>Halk Sağlığı</strong><span>Yönetim paneli</span></div></div>
       <ul>${PAGES.map(([id, t, ic]) => `<li><a href="#${id}" data-page="${id}">${I(ic)}${t}</a></li>`).join('')}</ul>
-      <div class="bottom"><a href="/">${I('chat')}Sohbete dön</a><button id="logout">${I('logout')}Çıkış yap</button></div>
+      <div class="bottom"><a href="/">${I('chat')}Sohbete dön</a><button id="themeBtn"></button><button id="logout">${I('logout')}Çıkış yap</button></div>
     </nav>
     <main class="content" id="main" tabindex="-1"></main></div>`;
+  $('themeBtn').addEventListener('click', toggleTheme); applyTheme();
   $('logout').addEventListener('click', async () => { try { await api('/api/auth/logout', { method: 'POST', body: {} }); } catch { /* */ } location.href = '/admin'; });
 }
 let pollT = null;

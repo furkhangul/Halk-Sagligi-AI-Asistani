@@ -18,22 +18,42 @@ import re
 from . import llm, rag
 
 # ---------------------------------------------------------------- Acil durum
-EMERGENCY_PATTERNS = [
-    r"göğ[üu]s(ümde|üm|te)? (ağrı|sıkış|baskı)", r"nefes (alam|darlı)", r"boğul", r"bilinc(i|ini) (kayb|kapa)",
-    r"bayıl(dı|ıyor)", r"kendinden geçti", r"\bfelç", r"yüz(ü|üm)? kay", r"konuşma(sı)? bozul",
-    r"(çok|ciddi|durmayan) kanama", r"kan kus", r"zehirlen", r"ilaç(ları)? (içti|yuttu|fazla)",
-    r"intihar", r"kendimi öldür", r"yaşamak istemiyorum", r"kendime zarar", r"nöbet geçir", r"havale geçir",
-    r"\bşok(ta|a girdi)?\b", r"dudak(lar)?ı? morar", r"anafilaksi", r"kalp krizi", r"\binme\b", r"yanık.*(geniş|büyük|yüz)",
-    r"ateş.*(bebe|yenidoğan).*(39|40)", r"karbonmonoksit|soba zehir", r"\bsilahla|bıçaklandı",
+# Türler: "ruh" (kendine zarar / intihar), "zehir" (zehirlenme: 112 + 114), "acil" (diğer acil belirtiler).
+# Sıra önemli: aynı mesajda birden fazlası varsa ilk eşleşen tür kullanılır.
+EMERGENCY_KINDS = [
+    ("ruh", [r"intihar", r"kendimi öldür", r"yaşamak istemiyorum", r"kendime zarar", r"ölmek istiyorum",
+             r"canıma kıy", r"hayatıma son"]),
+    ("zehir", [r"zehirlen", r"ilaç(ları)? (içti|yuttu|fazla)", r"fazla (ilaç|hap)", r"(çamaşır suyu|deterjan|tuz ruhu|kireç çözücü|pil|böcek ilacı|tarım ilacı|mantar).{0,20}(içti|yuttu|yedi)",
+               r"karbonmonoksit|soba zehir", r"yılan soktu|akrep soktu"]),
+    ("acil", [r"göğ[üu]s(ümde|üm|te)? (ağrı|sıkış|baskı)", r"nefes (alam|darlı)", r"boğul", r"bilinc(i|ini) (kayb|kapa)",
+              r"bayıl(dı|ıyor)", r"kendinden geçti", r"\bfelç", r"yüz(ü|üm)? kay", r"konuşma(sı)? bozul",
+              r"(çok|ciddi|durmayan) kanama", r"kan kus", r"nöbet geçir", r"havale geçir",
+              r"\bşok(ta|a girdi)?\b", r"dudak(lar)?ı? morar", r"anafilaksi", r"kalp krizi", r"\binme\b",
+              r"yanık.*(geniş|büyük|yüz)", r"ateş.*(bebe|yenidoğan).*(39|40)", r"\bsilahla|bıçaklandı"]),
 ]
-_EMERG = re.compile("|".join(EMERGENCY_PATTERNS))
+_KINDS = [(k, re.compile("|".join(p))) for k, p in EMERGENCY_KINDS]
+
+
+def emergency_kind(text):
+    """Mesajdaki acil durum türü ya da None. Karar kodla verilir, modele bırakılmaz."""
+    t = rag.tr_lower(text or "")
+    for kind, rx in _KINDS:
+        if rx.search(t):
+            return kind
+    return None
 
 
 def is_emergency(text):
-    return bool(_EMERG.search(rag.tr_lower(text or "")))
+    return emergency_kind(text) is not None
 
 
 EMERGENCY_LINE = "Bu bir acil durum olabilir: hemen 112'yi arayın."
+# Modele verilen tür bazlı yönerge (cevabın nasıl başlayacağı ve neye yönlendireceği)
+EMERGENCY_NOTES = {
+    "acil": "Bu mesajda acil durum belirtisi olabilir. Cevabına \"%s\" cümlesiyle başla; sonra yardım gelene kadar yapılacak birkaç güvenli adımı kısaca söyle." % EMERGENCY_LINE,
+    "zehir": "Bu mesajda zehirlenme şüphesi var. Cevabına \"%s\" cümlesiyle başla; Ulusal Zehir Danışma Merkezi'nin (114) de aranabileceğini söyle. Kusturmaya çalışmayı önerme; ürünün kutusunu/etiketini yanında tutmasını söyle." % EMERGENCY_LINE,
+    "ruh": "Kullanıcı kendine zarar verme ya da intihar düşüncesinden bahsediyor olabilir. Şefkatle ve yargılamadan cevap ver, yalnız olmadığını söyle; hemen tehlike varsa 112'yi aramasını, bir ruh sağlığı uzmanına ya da güvendiği birine ulaşmasını öner. Yöntem, araç veya doz hakkında asla bilgi verme.",
+}
 
 # ---------------------------------------------------------------- Kaynak kontrolü
 CITE_RE = re.compile(r"\[Kaynak:\s*([^\],]+?)\s*(?:,\s*([^\]]*))?\]")
