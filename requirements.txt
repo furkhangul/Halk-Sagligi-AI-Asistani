@@ -1,0 +1,8 @@
+# Doküman okuma
+pypdf
+python-docx
+openpyxl
+python-pptx
+# Vektör araması ve token sayımı
+numpy
+tokenizers

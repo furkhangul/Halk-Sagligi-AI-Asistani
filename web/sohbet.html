@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Halk Sağlığı Asistanı</title>
+<meta name="description" content="Kurum dokümanlarına dayalı, kaynak gösteren halk sağlığı asistanı.">
+<meta name="theme-color" content="#0f766e">
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/ortak.css">
+<link rel="stylesheet" href="/static/sohbet.css">
+<script src="/static/sohbet.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#q">Mesaj yazma alanına geç</a>
+
+<div class="app">
+  <aside class="side" id="side" aria-label="Kenar menüsü">
+    <div class="brand">
+      <img src="/static/logo.svg" alt="" width="34" height="34">
+      <div class="brand-text"><strong>Halk Sağlığı</strong><span>Asistanı</span></div>
+      <button class="icon-btn only-mobile" id="sideClose" aria-label="Menüyü kapat">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+
+    <button class="btn btn-ghost new-chat" id="newChat">
+      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+      Yeni sohbet <kbd aria-hidden="true">Ctrl K</kbd>
+    </button>
+
+    <div class="search">
+      <label for="search" class="sr-only">Sohbetlerde ara</label>
+      <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <input id="search" type="search" placeholder="Sohbetlerde ara" autocomplete="off">
+    </div>
+
+    <nav class="history" id="history" aria-label="Geçmiş sohbetler"></nav>
+
+    <div class="side-foot">
+      <button class="side-link" id="docsBtn">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
+        <span>Bilgi kaynakları</span><span class="count" id="docCount">0</span>
+      </button>
+      <button class="side-link" id="prefsBtn">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v18M3 12h18" opacity=".0"/><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/></svg>
+        <span>Görünüm ve erişilebilirlik</span>
+      </button>
+      <div class="account" id="account"></div>
+    </div>
+  </aside>
+  <div class="scrim" id="scrim" hidden></div>
+
+  <main class="main" id="main">
+    <header class="top">
+      <button class="icon-btn only-mobile" id="menuBtn" aria-label="Menüyü aç" aria-controls="side" aria-expanded="false">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      </button>
+      <h1 class="top-title" id="topTitle">Yeni sohbet</h1>
+      <div class="top-actions" id="topActions"></div>
+    </header>
+
+    <div class="scroller" id="scroller">
+      <div class="thread" id="thread"></div>
+    </div>
+
+    <div class="composer-wrap">
+      <button class="to-bottom" id="toBottom" aria-label="En alta git" hidden>
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12l7 7 7-7"/></svg>
+      </button>
+      <form class="composer" id="form">
+        <ul class="atts" id="atts" aria-label="Eklenen dosyalar"></ul>
+        <div class="composer-row">
+          <button type="button" class="icon-btn" id="attachBtn" aria-label="Dosya ya da fotoğraf ekle" title="Dosya ya da fotoğraf ekle">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.4 11.1-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5"/></svg>
+          </button>
+          <input type="file" id="fileIn" multiple hidden>
+          <label for="q" class="sr-only">Sorunuz</label>
+          <textarea id="q" rows="1" placeholder="Bir halk sağlığı sorusu sorun…" autocomplete="off" enterkeyhint="send"></textarea>
+          <button type="submit" class="send" id="send" aria-label="Gönder" disabled>
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+          </button>
+        </div>
+      </form>
+      <p class="disclaimer">Bilgilendirme amaçlıdır, hekim muayenesinin yerini tutmaz. Acil durumda <a href="tel:112">112</a>'yi arayın.</p>
+    </div>
+  </main>
+</div>
+
+<!-- Ekran okuyucular için duyurular -->
+<div class="sr-only" role="status" aria-live="polite" id="announce"></div>
+
+<!-- Giriş -->
+<dialog class="modal" id="loginDlg" aria-labelledby="loginTitle">
+  <div class="modal-head">
+    <div>
+      <img src="/static/logo.svg" alt="" width="44" height="44" class="login-logo">
+      <h2 id="loginTitle">Halk Sağlığı Asistanı'na hoş geldiniz</h2>
+      <p id="loginSub">Sohbetlerinizi saklamak, dosya ve fotoğraf ekleyebilmek için giriş yapın.</p>
+    </div>
+    <button class="icon-btn" data-close aria-label="Kapat">
+      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+    </button>
+  </div>
+  <div class="modal-body" id="loginBody"></div>
+</dialog>
+
+<!-- Bilgi kaynakları: kullanıcılar yalnızca adları görür -->
+<dialog class="modal wide" id="docsDlg" aria-labelledby="docsTitle">
+  <div class="modal-head">
+    <div>
+      <h2 id="docsTitle">Bilgi kaynakları</h2>
+      <p>Asistan cevaplarını bu kurum dokümanlarına dayandırır.</p>
+    </div>
+    <button class="icon-btn" data-close aria-label="Kapat">
+      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+    </button>
+  </div>
+  <div class="modal-body">
+    <ul class="doc-list" id="docList"></ul>
+    <p class="hint doc-note">Doküman içerikleri yalnızca yöneticiler tarafından görüntülenebilir ve yönetilebilir.</p>
+  </div>
+</dialog>
+
+<!-- Görünüm ve erişilebilirlik -->
+<dialog class="modal" id="prefsDlg" aria-labelledby="prefsTitle">
+  <div class="modal-head">
+    <div><h2 id="prefsTitle">Görünüm ve erişilebilirlik</h2><p>Tercihleriniz bu tarayıcıda saklanır.</p></div>
+    <button class="icon-btn" data-close aria-label="Kapat">
+      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+    </button>
+  </div>
+  <div class="modal-body">
+    <fieldset>
+      <legend>Tema</legend>
+      <div class="seg">
+        <label><input type="radio" name="theme" value="auto"><span>Sistem</span></label>
+        <label><input type="radio" name="theme" value="light"><span>Açık</span></label>
+        <label><input type="radio" name="theme" value="dark"><span>Koyu</span></label>
+      </div>
+    </fieldset>
+    <fieldset>
+      <legend>Yazı boyutu</legend>
+      <div class="seg">
+        <label><input type="radio" name="font" value="normal"><span>Normal</span></label>
+        <label><input type="radio" name="font" value="buyuk"><span>Büyük</span></label>
+        <label><input type="radio" name="font" value="cok-buyuk"><span>Çok büyük</span></label>
+      </div>
+    </fieldset>
+    <label class="check"><input type="checkbox" id="prefContrast"><span>Yüksek kontrast<small>Soluk metinleri ve kenarlıkları belirginleştirir.</small></span></label>
+    <label class="check"><input type="checkbox" id="prefMotion"><span>Hareketleri azalt<small>Animasyonları ve kayma efektlerini kapatır.</small></span></label>
+  </div>
+</dialog>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

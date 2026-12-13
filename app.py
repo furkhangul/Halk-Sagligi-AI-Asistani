@@ -1,290 +1,599 @@
 #!/usr/bin/env python3
-"""Halk Sağlığı LLM: yerel, dokümanlara dayalı (RAG) sohbet uygulaması.
+"""Halk Sağlığı AI Asistanı: sunucu.
 
-Ollama'yı kullanır. Ek kütüphane gerektirmez; PDF okumak için `pypdf` kuruluysa onu kullanır.
-Çalıştırma:  python3 app.py            -> http://localhost:8765
-             python3 app.py --reindex  -> dokümanları sıfırdan indeksle
+Çalıştırma:  python3 app.py                       -> http://localhost:8765
+             python3 app.py --reindex             -> dokümanları sıfırdan indeksle
+             python3 app.py --index-only          -> sadece indeksle ve çık
+             python3 app.py --admin-sifre-sifirla -> admin şifresini "admin" yap (ilk girişte değiştirilir)
+
+Sayfalar:  /       sohbet (misafir ya da kullanıcı girişi)
+           /admin  yönetim paneli
 """
-import hashlib
 import json
-import math
+import mimetypes
 import os
-import re
 import sys
 import threading
-import urllib.request
-import webbrowser
+import time
+import traceback
+import urllib.parse
+from collections import Counter
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-BASE = os.path.dirname(os.path.abspath(__file__))
-DOCS_DIR = os.path.join(BASE, "dokumanlar")
-INDEX_FILE = os.path.join(BASE, "veri", "indeks.json")
-CONFIG_FILE = os.path.join(BASE, "ayarlar.json")
+from hs import ayarlar, denetim, eposta, guvenlik, kimlik, llm, rag, sohbet, tokenlar, vt
 
-DEFAULTS = {
-    "ollama_url": "http://127.0.0.1:11434",
-    "chat_model": "halk-sagligi",
-    "embed_model": "bge-m3",
-    "port": 8765,
-    "chunk_chars": 1200,
-    "chunk_overlap": 200,
-    "top_k": 5,
-    "min_score": 0.45,
-    "keep_alive": "60m",  # model bu süre boyunca bellekte kalır (yeniden yükleme beklemesi olmaz)
-    "think": False,  # Gemma 4'ün gizli "düşünme" adımı: kapalıyken cevaplar ~3,5 kat hızlı
+STATIC = ayarlar.STATIC
+STATIC_FILES = {"sohbet.css", "sohbet.js", "admin.js", "ortak.css", "logo.svg", "favicon.svg"}
+MAX_JSON = 2 * 1024 * 1024
+
+CHAT_GUEST = guvenlik.RateLimiter(12, 10 * 60)
+CHAT_USER = guvenlik.RateLimiter(40, 10 * 60)
+ATTACH_LIMIT = guvenlik.RateLimiter(20, 10 * 60)
+LLM_SLOTS = threading.BoundedSemaphore(2)  # aynı anda en fazla 2 üretim; fazlası kısa süre sırada bekler
+
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "same-origin",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=()",
+    "Content-Security-Policy": ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                                "img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; "
+                                "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; "
+                                "form-action 'self' https://accounts.google.com"),
 }
 
 
-def load_config():
-    cfg = dict(DEFAULTS)
-    if os.path.exists(CONFIG_FILE):
-        with open(CONFIG_FILE, encoding="utf-8") as f:
-            cfg.update(json.load(f))
-    return cfg
+class HttpError(Exception):
+    def __init__(self, status, message, **extra):
+        super().__init__(message)
+        self.status, self.message, self.extra = status, message, extra
 
 
-CFG = load_config()
+def now_tr(ts):
+    return time.strftime("%d.%m.%Y %H:%M", time.localtime(ts)) if ts else ""
 
 
-# ---------------------------------------------------------------- Ollama API
-def ollama(path, payload, stream=False):
-    req = urllib.request.Request(
-        CFG["ollama_url"] + path,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-    )
-    resp = urllib.request.urlopen(req, timeout=600)
-    if stream:
-        return resp
-    with resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-
-def embed(texts):
-    out = []
-    for i in range(0, len(texts), 16):
-        r = ollama("/api/embed", {"model": CFG["embed_model"], "input": texts[i:i + 16],
-                                  "keep_alive": CFG["keep_alive"]})
-        out.extend(normalize(v) for v in r["embeddings"])
-    return out
-
-
-def normalize(v):
-    n = math.sqrt(sum(x * x for x in v)) or 1.0
-    return [x / n for x in v]
-
-
-# ---------------------------------------------------------------- Dokümanlar
-def read_file(path):
-    ext = os.path.splitext(path)[1].lower()
-    if ext in (".txt", ".md"):
-        with open(path, encoding="utf-8", errors="ignore") as f:
-            return f.read()
-    if ext == ".pdf":
-        try:
-            from pypdf import PdfReader
-        except ImportError:
-            print("  ! PDF atlandı (pypdf kurulu değil, kurulum.command'ı çalıştırın):", path)
-            return ""
-        reader = PdfReader(path)
-        return "\n".join((p.extract_text() or "") for p in reader.pages)
-    if ext == ".docx":
-        try:
-            import docx  # python-docx
-        except ImportError:
-            print("  ! DOCX atlandı (python-docx kurulu değil):", path)
-            return ""
-        return "\n".join(p.text for p in docx.Document(path).paragraphs)
-    return ""
-
-
-def chunk(text):
-    text = re.sub(r"[ \t]+", " ", text)
-    text = re.sub(r"\n{3,}", "\n\n", text).strip()
-    size, overlap = CFG["chunk_chars"], CFG["chunk_overlap"]
-    paras = [p.strip() for p in text.split("\n\n") if p.strip()]
-    chunks, cur = [], ""
-    for p in paras:
-        while len(p) > size:  # çok uzun paragrafı böl
-            if cur:
-                chunks.append(cur)
-                cur = ""
-            chunks.append(p[:size])
-            p = p[size - overlap:]
-        if len(cur) + len(p) + 2 <= size:
-            cur = (cur + "\n\n" + p) if cur else p
-        else:
-            if cur:
-                chunks.append(cur)
-            tail = cur[-overlap:] if cur else ""
-            cur = (tail + "\n\n" + p) if tail else p
-    if cur:
-        chunks.append(cur)
-    return chunks
-
-
-def file_hash(path):
-    h = hashlib.sha1()
-    with open(path, "rb") as f:
-        for b in iter(lambda: f.read(1 << 20), b""):
-            h.update(b)
-    return h.hexdigest()
-
-
-def build_index(force=False):
-    os.makedirs(os.path.dirname(INDEX_FILE), exist_ok=True)
-    old = {}
-    if os.path.exists(INDEX_FILE) and not force:
-        with open(INDEX_FILE, encoding="utf-8") as f:
-            old = json.load(f).get("files", {})
-    files = {}
-    for root, _, names in os.walk(DOCS_DIR):
-        for n in sorted(names):
-            if n.startswith(".") or n.lower() == "beni_oku.md":
-                continue
-            path = os.path.join(root, n)
-            rel = os.path.relpath(path, DOCS_DIR)
-            if os.path.splitext(n)[1].lower() not in (".txt", ".md", ".pdf", ".docx"):
-                continue
-            hsh = file_hash(path)
-            if rel in old and old[rel]["hash"] == hsh and old[rel].get("embed_model") == CFG["embed_model"]:
-                files[rel] = old[rel]
-                continue
-            print("  İndeksleniyor:", rel)
-            parts = chunk(read_file(path))
-            if not parts:
-                continue
-            vecs = embed(parts)
-            files[rel] = {"hash": hsh, "embed_model": CFG["embed_model"],
-                          "chunks": [{"text": t, "vec": v} for t, v in zip(parts, vecs)]}
-    with open(INDEX_FILE, "w", encoding="utf-8") as f:
-        json.dump({"files": files}, f, ensure_ascii=False)
-    total = sum(len(v["chunks"]) for v in files.values())
-    print("  İndeks hazır: %d dosya, %d parça" % (len(files), total))
-    return files
-
-
-INDEX = {}
-INDEX_LOCK = threading.Lock()
-
-
-def search(query, k):
-    with INDEX_LOCK:
-        items = [(rel, c) for rel, d in INDEX.items() for c in d["chunks"]]
-    if not items:
-        return []
-    q = embed([query])[0]
-    scored = [(sum(a * b for a, b in zip(q, c["vec"])), rel, c["text"]) for rel, c in items]
-    scored.sort(key=lambda x: x[0], reverse=True)
-    return [s for s in scored[:k] if s[0] >= CFG["min_score"]]
-
-
-def build_messages(history):
-    question = history[-1]["content"]
-    hits = search(question, CFG["top_k"])
-    msgs = list(history[:-1])
-    if hits:
-        ctx = "\n\n".join("[Kaynak: %s]\n%s" % (rel, txt) for _, rel, txt in hits)
-        content = ("KAYNAK DOKÜMANLAR:\n%s\n\n---\nKULLANICI SORUSU: %s" % (ctx, question))
-    else:
-        content = question
-    msgs.append({"role": "user", "content": content})
-    sources = sorted({rel for _, rel, _ in hits})
-    return msgs, sources
-
-
-# ---------------------------------------------------------------- Web arayüzü
 class Handler(BaseHTTPRequestHandler):
+    server_version = "HalkSagligi"
+    sys_version = ""
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, *a):
         pass
 
-    def _send(self, code, body, ctype):
+    # ------------------------------------------------------------ yardımcılar
+    @property
+    def ip(self):
+        return guvenlik.client_ip(self)
+
+    def cookies(self):
+        c = SimpleCookie()
+        try:
+            c.load(self.headers.get("Cookie", ""))
+        except Exception:
+            return {}
+        return {k: v.value for k, v in c.items()}
+
+    def session_token(self):
+        return self.cookies().get(kimlik.COOKIE)
+
+    def user(self):
+        if not hasattr(self, "_user"):
+            self._user = kimlik.session_user(self.session_token())
+        return self._user
+
+    def require_admin(self, allow_must_change=False):
+        u = self.user()
+        if not u or u["role"] != "admin":
+            raise HttpError(401, "Yönetici girişi gerekli")
+        if u["must_change"] and not allow_must_change:
+            raise HttpError(403, "Önce şifrenizi değiştirin", must_change=True)
+        return u
+
+    def https(self):
+        return guvenlik.is_https(self, ayarlar.get("public_url"))
+
+    def cookie_header(self, name, value, max_age, http_only=True):
+        parts = ["%s=%s" % (name, value), "Path=/", "Max-Age=%d" % max_age, "SameSite=Lax"]
+        if http_only:
+            parts.append("HttpOnly")
+        if self.https():
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    def send(self, status, body, ctype, headers=None, cache="no-store"):
         data = body.encode("utf-8") if isinstance(body, str) else body
-        self.send_response(code)
+        self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", cache)
+        for k, v in SECURITY_HEADERS.items():
+            self.send_header(k, v)
+        for k, v in (headers or []):
+            self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(data)
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def json(self, obj, status=200, headers=None):
+        self.send(status, json.dumps(obj, ensure_ascii=False), "application/json; charset=utf-8", headers)
+
+    def read_body(self, limit):
+        try:
+            size = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            raise HttpError(400, "Geçersiz istek")
+        if size > limit:
+            self.close_connection = True
+            raise HttpError(413, "İstek çok büyük (sınır %d MB)" % (limit // (1024 * 1024)))
+        return self.rfile.read(size) if size else b""
+
+    def read_json(self):
+        raw = self.read_body(MAX_JSON)
+        try:
+            data = json.loads(raw or b"{}")
+        except ValueError:
+            raise HttpError(400, "Geçersiz JSON")
+        if not isinstance(data, dict):
+            raise HttpError(400, "Geçersiz istek")
+        return data
+
+    def query(self):
+        return {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).items()}
+
+    def redirect(self, location, headers=None):
+        self.send(302, "", "text/plain", [("Location", location)] + (headers or []))
+
+    # ------------------------------------------------------------ yönlendirme
+    def do_HEAD(self):
+        self.do_GET()
 
     def do_GET(self):
-        if self.path == "/":
-            with open(os.path.join(BASE, "arayuz.html"), encoding="utf-8") as f:
-                return self._send(200, f.read(), "text/html; charset=utf-8")
-        if self.path == "/api/info":
-            with INDEX_LOCK:
-                docs = sorted(INDEX.keys())
-            return self._send(200, json.dumps({"model": CFG["chat_model"], "docs": docs}),
-                              "application/json")
-        self._send(404, "yok", "text/plain")
+        self.dispatch(GET_ROUTES)
 
     def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
-        if self.path == "/api/reindex":
-            global INDEX
-            files = build_index(force=False)
-            with INDEX_LOCK:
-                INDEX = files
-            return self._send(200, json.dumps({"docs": sorted(files.keys())}), "application/json")
-        if self.path != "/api/chat":
-            return self._send(404, "yok", "text/plain")
-        history = [m for m in body.get("messages", []) if m.get("role") in ("user", "assistant")][-12:]
-        if not history:
-            return self._send(400, "mesaj yok", "text/plain")
+        # CSRF: tüm POST istekleri sayfanın kendi JS'inden gelen özel başlığı taşımalı.
+        # Tarayıcılar başka sitelerden bu başlıkla istek atamaz (CORS ön kontrolü).
+        if self.headers.get("X-HS") != "1":
+            self.close_connection = True
+            return self.json({"error": "Geçersiz istek kaynağı"}, 403)
+        self.dispatch(POST_ROUTES)
+
+    def dispatch(self, routes):
+        path = urllib.parse.urlparse(self.path).path
+        fn = routes.get(path)
+        if fn is None and path.startswith("/static/"):
+            fn = Handler.static
         try:
-            msgs, sources = build_messages(history)
-            resp = ollama("/api/chat", {"model": CFG["chat_model"], "messages": msgs, "stream": True,
-                                        "think": CFG["think"], "keep_alive": CFG["keep_alive"]}, stream=True)
-        except Exception as e:  # Ollama kapalı vb.
-            return self._send(500, "Ollama'ya ulaşılamadı: %s" % e, "text/plain; charset=utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
-        self.end_headers()
-        self.wfile.write((json.dumps({"sources": sources}) + "\n").encode("utf-8"))
-        self.wfile.flush()
-        with resp:  # kullanıcı "Durdur"a basarsa bağlantı kopar; resp kapanınca Ollama da üretimi keser
+            if fn is None:
+                raise HttpError(404, "Bulunamadı")
+            fn(self)
+        except HttpError as e:
+            self.close_connection = True  # okunmamış gövde bir sonraki isteği bozmasın
+            self.json(dict({"error": e.message}, **e.extra), e.status)
+        except (kimlik.AuthError, sohbet.ChatError) as e:
+            self.close_connection = True
+            self.json({"error": str(e)}, e.status)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception:
+            traceback.print_exc()
             try:
-                for line in resp:
-                    if not line.strip():
-                        continue
-                    part = json.loads(line)
-                    tok = part.get("message", {}).get("content", "")
-                    if tok:
-                        self.wfile.write((json.dumps({"t": tok}) + "\n").encode("utf-8"))
-                        self.wfile.flush()
-                    if part.get("done"):
-                        break
-            except (BrokenPipeError, ConnectionResetError):
+                self.json({"error": "Beklenmeyen bir hata oluştu"}, 500)
+            except Exception:
                 pass
 
+    # ------------------------------------------------------------ sayfalar
+    def page(self, name):
+        with open(os.path.join(ayarlar.WEB_DIR, name), encoding="utf-8") as f:
+            self.send(200, f.read(), "text/html; charset=utf-8", cache="no-cache")
 
-def warm_up():
-    """Modeli ve sistem prompt'unu önceden belleğe al; ilk soru beklemeden cevaplansın."""
-    try:
-        ollama("/api/chat", {"model": CFG["chat_model"], "keep_alive": CFG["keep_alive"],
-                             "messages": [{"role": "user", "content": "merhaba"}],
-                             "stream": False, "think": CFG["think"], "options": {"num_predict": 1}})
-        ollama("/api/embed", {"model": CFG["embed_model"], "input": ["ısınma"],
-                              "keep_alive": CFG["keep_alive"]})
-        print("  Model belleğe yüklendi, hazır.")
-    except Exception as e:
-        print("  Ön yükleme yapılamadı:", e)
+    def index(self):
+        self.page("sohbet.html")
+
+    def admin_page(self):
+        self.page("admin.html")
+
+    def static(self):
+        name = urllib.parse.urlparse(self.path).path[len("/static/"):]
+        if name not in STATIC_FILES:
+            raise HttpError(404, "Bulunamadı")
+        with open(os.path.join(ayarlar.WEB_DIR, name), "rb") as f:
+            data = f.read()
+        ctype = {"css": "text/css; charset=utf-8", "js": "text/javascript; charset=utf-8",
+                 "svg": "image/svg+xml"}.get(name.rsplit(".", 1)[-1], mimetypes.guess_type(name)[0])
+        self.send(200, data, ctype, cache="no-cache")
+
+    def health(self):
+        self.json({"ok": True})
+
+    # ------------------------------------------------------------ genel API
+    def me(self):
+        u = self.user()
+        self.json({
+            "user": {"email": u["email"], "name": u["name"], "role": u["role"], "must_change": bool(u["must_change"])}
+            if u else None,
+            "features": {"google": kimlik.google_enabled(), "email": eposta.configured() or self.ip in ("127.0.0.1", "::1"),
+                         "guest": ayarlar.get("guest_enabled"), "guest_attachments": ayarlar.get("guest_attachments"),
+                         "strict": ayarlar.get("strict_mode"), "verify": ayarlar.get("verify_answers")},
+            "attach_types": list(sohbet.ATTACH_EXT),
+        })
+
+    def public_docs(self):
+        # Kullanıcılar yalnızca doküman adlarını görür; içerik ve dosyanın kendisi admin'e özeldir.
+        self.json({"docs": rag.public_docs()})
+
+    # ------------------------------------------------------------ giriş
+    def set_session(self, user):
+        token, ttl = kimlik.create_session(user["id"], user["role"], self.ip, self.headers.get("User-Agent"))
+        vt.log_event("login", user["id"], role=user["role"])
+        if user["role"] != "admin":
+            kimlik.notify_login(user, self.ip, self.headers.get("User-Agent"))
+        return ("Set-Cookie", self.cookie_header(kimlik.COOKIE, token, ttl))
+
+    def auth_admin(self):
+        b = self.read_json()
+        u = kimlik.admin_login(b.get("username"), b.get("password"), self.ip)
+        self.json({"ok": True, "must_change": bool(u["must_change"])}, headers=[self.set_session(u)])
+
+    def auth_email_start(self):
+        kimlik.start_email_login(self.read_json().get("email"), self.ip)
+        self.json({"ok": True})
+
+    def auth_email_verify(self):
+        b = self.read_json()
+        u = kimlik.finish_email_login(b.get("email"), b.get("code"))
+        self.json({"ok": True}, headers=[self.set_session(u)])
+
+    def auth_logout(self):
+        kimlik.end_session(self.session_token())
+        self.json({"ok": True}, headers=[("Set-Cookie", self.cookie_header(kimlik.COOKIE, "", 0))])
+
+    def google_start(self):
+        if not kimlik.google_enabled():
+            raise HttpError(404, "Google ile giriş ayarlanmamış")
+        url, state = kimlik.google_start()
+        self.redirect(url, [("Set-Cookie", self.cookie_header("hs_g", state, 600))])
+
+    def google_callback(self):
+        q = self.query()
+        clear = ("Set-Cookie", self.cookie_header("hs_g", "", 0))
+        if "error" in q:
+            return self.redirect("/?giris=iptal", [clear])
+        try:
+            u = kimlik.google_finish(q.get("code", ""), q.get("state", ""), self.cookies().get("hs_g"))
+        except kimlik.AuthError as e:
+            return self.redirect("/?giris=hata&mesaj=" + urllib.parse.quote(str(e)), [clear])
+        self.redirect("/?giris=tamam", [clear, self.set_session(u)])
+
+    # ------------------------------------------------------------ sohbet
+    def owner(self):
+        u = self.user()
+        return ("u:%d" % u["id"]) if u else ("g:" + self.ip)
+
+    def attachments_allowed(self):
+        return bool(self.user()) or ayarlar.get("guest_attachments")
+
+    def attach(self):
+        if not self.user() and not ayarlar.get("guest_enabled"):
+            raise HttpError(401, "Giriş yapın")
+        if not self.attachments_allowed():
+            raise HttpError(403, "Dosya ya da fotoğraf eklemek için giriş yapın", need_login=True)
+        if not ATTACH_LIMIT.allow(self.owner()):
+            raise HttpError(429, "Çok fazla dosya eklendi. Biraz sonra tekrar deneyin.")
+        data = self.read_body(sohbet.MAX_ATTACH_MB * 1024 * 1024)
+        self.json(sohbet.add_attachment(self.query().get("name", ""), data, self.owner()))
+
+    def chat(self):
+        u = self.user()
+        if not u and not ayarlar.get("guest_enabled"):
+            raise HttpError(401, "Sohbet için giriş yapın", need_login=True)
+        limiter, key = (CHAT_USER, "u%d" % u["id"]) if u else (CHAT_GUEST, self.ip)
+        if not limiter.allow(key):
+            extra = {} if u else {"need_login": True}
+            raise HttpError(429, "Kısa sürede çok fazla soru soruldu. %d saniye sonra tekrar deneyin."
+                            % limiter.retry_after(key), **extra)
+        body = self.read_json()
+        t0 = time.time()
+        prep = sohbet.prepare(body.get("messages"), self.owner(), self.attachments_allowed())
+
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        for k, v in SECURITY_HEADERS.items():
+            self.send_header(k, v)
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
+        def emit(obj):
+            self.wfile.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+            self.wfile.flush()
+
+        emit({"sources": prep["sources"], "mode": prep["mode"], "emergency": prep["emergency"]})
+        answer, verify = "", None
+        if prep["fixed_answer"]:
+            answer = prep["fixed_answer"]
+            emit({"t": answer})
+            verify = {"status": "fixed", "issues": []}
+        else:
+            if not LLM_SLOTS.acquire(timeout=1):
+                emit({"phase": "queue"})
+                if not LLM_SLOTS.acquire(timeout=180):
+                    emit({"error": "Sistem şu anda çok yoğun. Lütfen biraz sonra tekrar deneyin."})
+                    return
+            try:
+                resp = llm.chat_stream(prep["messages"])
+                with resp:  # bağlantı koparsa resp kapanır ve Ollama üretimi keser
+                    for line in resp:
+                        if not line.strip():
+                            continue
+                        part = json.loads(line)
+                        tok = part.get("message", {}).get("content", "")
+                        if tok:
+                            answer += tok
+                            emit({"t": tok})
+                        if part.get("done"):
+                            break
+                # Uydurma kaynak etiketlerini temizle
+                allowed = [os.path.basename(r) for _, r, _, _ in prep["hits"]]
+                cleaned = sohbet.strip_bad_citations(answer, allowed)
+                if cleaned != answer:
+                    answer = cleaned
+                    emit({"replace": answer})
+                if prep["mode"] == "dokuman" or (prep["mode"] == "ek" and prep["extra_texts"]):
+                    emit({"phase": "verifying"})
+                    verify = denetim.verify(answer, prep["hits"], prep["extra_texts"],
+                                            use_llm=ayarlar.get("verify_answers"))
+                elif prep["mode"] == "ek":
+                    verify = {"status": "image", "issues": []}
+                else:
+                    verify = {"status": "general", "issues": []}
+            except llm.OllamaError as e:
+                emit({"error": str(e)})
+                return
+            finally:
+                LLM_SLOTS.release()
+        final_sources = sohbet.cited_sources(answer, prep["sources"]) if prep["sources"] else []
+        emit({"verify": verify, "sources_final": final_sources, "done": True})
+        vt.log_event("chat", u["id"] if u else None, mode=prep["mode"], guest=not u,
+                     sources=sorted({s["name"] for s in final_sources}), verify=verify["status"],
+                     issues=len(verify["issues"]), emergency=prep["emergency"],
+                     ms=int((time.time() - t0) * 1000))
+
+    # ------------------------------------------------------------ admin
+    def admin_status(self):
+        self.require_admin()
+        self.json({"docs": rag.admin_docs(),
+                   "indexing": {k: rag.STATUS[k] for k in ("running", "file", "step", "done", "total")},
+                   "formats": list(rag.SUPPORTED)})
+
+    def admin_doc(self):
+        self.require_admin()
+        name = self.query().get("name", "")
+        chunks = rag.doc_chunks(name)
+        if chunks is None:
+            raise HttpError(404, "Doküman bulunamadı")
+        self.json({"name": name, "chunks": chunks})
+
+    def admin_file(self):
+        self.require_admin()
+        path = rag.safe_doc_path(self.query().get("name", ""))
+        if not path or not os.path.isfile(path):
+            raise HttpError(404, "Dosya bulunamadı")
+        with open(path, "rb") as f:
+            data = f.read()
+        fname = urllib.parse.quote(os.path.basename(path))
+        self.send(200, data, mimetypes.guess_type(path)[0] or "application/octet-stream",
+                  [("Content-Disposition", "attachment; filename*=UTF-8''%s" % fname)])
+
+    def admin_upload(self):
+        self.require_admin()
+        name = self.query().get("name", "")
+        path = rag.safe_doc_path(os.path.basename(name.replace("\\", "/")))
+        if not path:
+            raise HttpError(400, "Desteklenmeyen dosya türü")
+        data = self.read_body(STATIC["max_upload_mb"] * 1024 * 1024)
+        os.makedirs(ayarlar.DOCS_DIR, exist_ok=True)
+        tmp = os.path.join(ayarlar.DOCS_DIR, ".yukleniyor-%d" % threading.get_ident())
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+        vt.log_event("upload", self.user()["id"], name=os.path.basename(path), size=len(data))
+        rag.request_index()
+        self.admin_status()
+
+    def admin_delete(self):
+        u = self.require_admin()
+        name = self.read_json().get("name", "")
+        path = rag.safe_doc_path(name)
+        if not path or not os.path.isfile(path):
+            raise HttpError(404, "Dosya bulunamadı")
+        os.remove(path)
+        vt.log_event("delete", u["id"], name=name)
+        rag.request_index()
+        self.admin_status()
+
+    def admin_reindex(self):
+        self.require_admin()
+        rag.request_index(force=bool(self.read_json().get("force")))
+        self.admin_status()
+
+    def admin_stats(self):
+        self.require_admin()
+        now = time.time()
+        rows = vt.q("SELECT ts, user_id, data FROM events WHERE kind='chat' AND ts > ?", (now - 90 * 86400,))
+        modes, verify, usage, last_used, daily = Counter(), Counter(), Counter(), {}, Counter()
+        guests = emerg = 0
+        for r in rows:
+            d = json.loads(r["data"])
+            modes[d.get("mode")] += 1
+            verify[d.get("verify")] += 1
+            guests += bool(d.get("guest"))
+            emerg += bool(d.get("emergency"))
+            for s in d.get("sources", []):
+                usage[s] += 1
+                last_used[s] = max(last_used.get(s, 0), r["ts"])
+            if r["ts"] > now - 14 * 86400:
+                daily[time.strftime("%Y-%m-%d", time.localtime(r["ts"]))] += 1
+        days = [time.strftime("%Y-%m-%d", time.localtime(now - i * 86400)) for i in range(13, -1, -1)]
+        docs = rag.admin_docs()
+        doc_usage = sorted(({"name": d["name"], "count": usage.get(os.path.basename(d["name"]), 0),
+                             "last": now_tr(last_used.get(os.path.basename(d["name"])))} for d in docs),
+                           key=lambda x: -x["count"])
+        self.json({
+            "chats_90d": len(rows),
+            "chats_7d": sum(1 for r in rows if r["ts"] > now - 7 * 86400),
+            "guest_share": round(guests / len(rows) * 100) if rows else 0,
+            "emergency": emerg,
+            "modes": dict(modes), "verify": dict(verify),
+            "daily": [{"day": d[8:] + "." + d[5:7], "count": daily.get(d, 0)} for d in days],  # gün.ay
+            "users": vt.q1("SELECT COUNT(*) n FROM users WHERE role='user'")["n"],
+            "users_7d": vt.q1("SELECT COUNT(*) n FROM users WHERE role='user' AND created > ?", (now - 7 * 86400,))["n"],
+            "docs": len(docs), "chunks": sum(d["chunks"] for d in docs),
+            "tokens": sum(d.get("tokens", 0) or 0 for d in docs),
+            "doc_usage": doc_usage,
+        })
+
+    def admin_users(self):
+        self.require_admin()
+        counts = Counter(r["user_id"] for r in vt.q("SELECT user_id FROM events WHERE kind='chat' AND user_id IS NOT NULL"))
+        users = [{"id": r["id"], "email": r["email"], "name": r["name"], "google": bool(r["google_sub"]),
+                  "created": now_tr(r["created"]), "last_login": now_tr(r["last_login"]),
+                  "disabled": bool(r["disabled"]), "chats": counts.get(r["id"], 0)}
+                 for r in vt.q("SELECT * FROM users WHERE role='user' ORDER BY created DESC LIMIT 1000")]
+        self.json({"users": users})
+
+    def admin_user_action(self):
+        self.require_admin()
+        b = self.read_json()
+        uid, action = b.get("id"), b.get("action")
+        row = vt.q1("SELECT * FROM users WHERE id=? AND role='user'", (uid,))
+        if not row:
+            raise HttpError(404, "Kullanıcı bulunamadı")
+        if action == "disable":
+            vt.ex("UPDATE users SET disabled=1 WHERE id=?", (uid,))
+            kimlik.end_all_sessions(uid)
+        elif action == "enable":
+            vt.ex("UPDATE users SET disabled=0 WHERE id=?", (uid,))
+        elif action == "delete":
+            vt.ex("DELETE FROM users WHERE id=?", (uid,))
+        else:
+            raise HttpError(400, "Geçersiz işlem")
+        self.admin_users()
+
+    def admin_settings_get(self):
+        self.require_admin()
+        model = ayarlar.get("chat_model")
+        self.json({"settings": ayarlar.all_panel(), "models": llm.models(),
+                   "vision": "vision" in llm.capabilities(model),
+                   "smtp_ok": eposta.configured(), "google_ok": kimlik.google_enabled(),
+                   "google_redirect": kimlik.google_redirect_uri(), "tokenizer": tokenlar.available()})
+
+    def admin_settings_set(self):
+        self.require_admin()
+        b = self.read_json()
+        changes = {}
+        for k, v in b.items():
+            if k in ayarlar.SECRET_KEYS and v in ("", None):
+                continue  # boş bırakılan şifre alanı mevcut değeri korur
+            try:
+                changes[k] = ayarlar.validate(k, v)
+            except ValueError as e:
+                raise HttpError(400, str(e))
+        if "chat_model" in changes and changes["chat_model"] not in {m["name"] for m in llm.models()}:
+            raise HttpError(400, "Bu model Ollama'da kurulu değil")
+        reindex = any(k in changes and changes[k] != ayarlar.get(k) for k in ("chunk_tokens", "chunk_overlap_tokens"))
+        reload = any(k in changes and changes[k] != ayarlar.get(k) for k in ("chat_model", "num_ctx"))
+        for k, v in changes.items():
+            vt.set_setting(k, v)
+        vt.log_event("settings", self.user()["id"], keys=sorted(changes))
+        if reindex:
+            rag.request_index()
+        if reload:
+            threading.Thread(target=llm.warm_up, args=(ayarlar.system_prompt(),), daemon=True).start()
+        self.admin_settings_get()
+
+    def admin_password(self):
+        u = self.require_admin(allow_must_change=True)
+        b = self.read_json()
+        kimlik.change_admin_password(u["id"], b.get("current"), b.get("new"))
+        kimlik.end_all_sessions(u["id"], keep_token=self.session_token())
+        self.json({"ok": True})
+
+    def admin_test_mail(self):
+        self.require_admin()
+        to = (self.read_json().get("to") or "").strip()
+        if not guvenlik.valid_email(to):
+            raise HttpError(400, "Geçerli bir e-posta adresi girin")
+        try:
+            eposta.send(to, "Halk Sağlığı Asistanı: deneme e-postası",
+                        "E-posta ayarlarınız çalışıyor.",
+                        eposta.layout("E-posta ayarlarınız çalışıyor", "<p>Bu bir deneme e-postasıdır.</p>"),
+                        background=False)
+        except Exception as e:
+            raise HttpError(400, "Gönderilemedi: %s" % e)
+        self.json({"ok": True})
+
+
+GET_ROUTES = {
+    "/": Handler.index, "/admin": Handler.admin_page, "/healthz": Handler.health,
+    "/api/me": Handler.me, "/api/docs": Handler.public_docs,
+    "/auth/google": Handler.google_start, "/auth/google/callback": Handler.google_callback,
+    "/api/admin/status": Handler.admin_status, "/api/admin/doc": Handler.admin_doc,
+    "/api/admin/file": Handler.admin_file, "/api/admin/stats": Handler.admin_stats,
+    "/api/admin/users": Handler.admin_users, "/api/admin/settings": Handler.admin_settings_get,
+}
+POST_ROUTES = {
+    "/api/auth/admin": Handler.auth_admin, "/api/auth/email/start": Handler.auth_email_start,
+    "/api/auth/email/verify": Handler.auth_email_verify, "/api/auth/logout": Handler.auth_logout,
+    "/api/chat": Handler.chat, "/api/attach": Handler.attach,
+    "/api/admin/upload": Handler.admin_upload, "/api/admin/delete": Handler.admin_delete,
+    "/api/admin/reindex": Handler.admin_reindex, "/api/admin/settings": Handler.admin_settings_set,
+    "/api/admin/password": Handler.admin_password, "/api/admin/test-mail": Handler.admin_test_mail,
+    "/api/admin/user": Handler.admin_user_action,
+}
 
 
 def main():
-    global INDEX
-    print("Halk Sağlığı LLM başlatılıyor...")
+    print("Halk Sağlığı Asistanı başlatılıyor...")
+    vt.init()
+    if "--admin-sifre-sifirla" in sys.argv:
+        vt.ex("UPDATE users SET pw_hash=?, must_change=1 WHERE email='admin' AND role='admin'",
+              (guvenlik.hash_password("admin"),))
+        vt.ex("DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE role='admin')")
+        print("  Admin şifresi 'admin' yapıldı. İlk girişte yeni şifre belirlemeniz istenecek.")
+        return
+    model = ayarlar.get("chat_model")
     try:
-        ollama("/api/show", {"model": CFG["chat_model"]})
-    except Exception:
+        llm.call("/api/show", {"model": model}, timeout=10)
+    except llm.OllamaError:
         print("\n HATA: Ollama çalışmıyor ya da '%s' modeli yok.\n"
-              " Ollama uygulamasını açın ve kurulum.command'ı çalıştırın.\n" % CFG["chat_model"])
+              " Ollama uygulamasını açın ve kurulum.command'ı çalıştırın.\n" % model)
         sys.exit(1)
-    INDEX = build_index(force="--reindex" in sys.argv)
-    threading.Thread(target=warm_up, daemon=True).start()
-    url = "http://localhost:%d" % CFG["port"]
-    srv = ThreadingHTTPServer(("127.0.0.1", CFG["port"]), Handler)
-    print("Hazır:", url, "(kapatmak için Ctrl+C)")
+    if rag.np is None:
+        print("  (numpy kurulu değil: arama çalışır ama büyük doküman setlerinde yavaşlar)")
+    tokenlar.available()
+    rag.load_index()
+    force = "--reindex" in sys.argv
+    if "--index-only" in sys.argv:
+        rag.build_index(force)
+        return
+    rag.start_worker()
+    rag.request_index(force)
+    threading.Thread(target=llm.warm_up, args=(ayarlar.system_prompt(),), daemon=True).start()
+    host, port = STATIC["host"], STATIC["port"]
+    srv = ThreadingHTTPServer((host, port), Handler)
+    srv.daemon_threads = True
+    url = "http://localhost:%d" % port
+    print("Hazır: %s  ·  Yönetim paneli: %s/admin  (kapatmak için Ctrl+C)" % (url, url))
+    admin = vt.q1("SELECT must_change FROM users WHERE role='admin'")
+    if admin and admin["must_change"]:
+        print("  ! Admin şifresi hâlâ varsayılan (admin/admin). Panele ilk girişte değiştirin.")
     if "--no-browser" not in sys.argv:
+        import webbrowser
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
     try:
         srv.serve_forever()

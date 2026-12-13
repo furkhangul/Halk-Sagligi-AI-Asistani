@@ -1,0 +1,150 @@
+"""Halüsinasyona karşı denetimler.
+
+Hiçbir dil modeli %100 doğruluk garantisi veremez; bu modül yanlış bilginin kullanıcıya fark
+edilmeden ulaşmasını önlemek için katmanlı kontroller uygular:
+
+  1. Acil durum algılama (kod ile): 112 uyarısı modele bırakılmaz.
+  2. Kaynak kontrolü (kod ile): cevapta gösterilen her [Kaynak: ...] modele gerçekten verilmiş olmalı.
+  3. Sayı kontrolü (kod ile): kaynağa dayandırılan cümlelerdeki doz, yaş, gün gibi her sayı
+     o kaynak metninde gerçekten geçmeli.
+  4. Doğrulayıcı geçişi (model ile, sıcaklık 0): cevap kaynaklarla karşılaştırılır,
+     desteklenmeyen iddialar listelenir.
+
+Sonuç kullanıcıya "Kaynaklarla doğrulandı" ya da "Dikkat: doğrulanamayan ifadeler" olarak gösterilir.
+"""
+import json
+import re
+
+from . import llm, rag
+
+# ---------------------------------------------------------------- Acil durum
+EMERGENCY_PATTERNS = [
+    r"göğ[üu]s(ümde|üm|te)? (ağrı|sıkış|baskı)", r"nefes (alam|darlı)", r"boğul", r"bilinc(i|ini) (kayb|kapa)",
+    r"bayıl(dı|ıyor)", r"kendinden geçti", r"\bfelç", r"yüz(ü|üm)? kay", r"konuşma(sı)? bozul",
+    r"(çok|ciddi|durmayan) kanama", r"kan kus", r"zehirlen", r"ilaç(ları)? (içti|yuttu|fazla)",
+    r"intihar", r"kendimi öldür", r"yaşamak istemiyorum", r"kendime zarar", r"nöbet geçir", r"havale geçir",
+    r"\bşok(ta|a girdi)?\b", r"dudak(lar)?ı? morar", r"anafilaksi", r"kalp krizi", r"\binme\b", r"yanık.*(geniş|büyük|yüz)",
+    r"ateş.*(bebe|yenidoğan).*(39|40)", r"karbonmonoksit|soba zehir", r"\bsilahla|bıçaklandı",
+]
+_EMERG = re.compile("|".join(EMERGENCY_PATTERNS))
+
+
+def is_emergency(text):
+    return bool(_EMERG.search(rag.tr_lower(text or "")))
+
+
+EMERGENCY_LINE = "Bu bir acil durum olabilir: hemen 112'yi arayın."
+
+# ---------------------------------------------------------------- Kaynak kontrolü
+CITE_RE = re.compile(r"\[Kaynak:\s*([^\],]+?)\s*(?:,\s*([^\]]*))?\]")
+
+
+def check_citations(answer, allowed_names):
+    issues, allowed = [], {n.lower() for n in allowed_names}
+    allowed_base = {n.rsplit("/", 1)[-1] for n in allowed}
+    for m in CITE_RE.finditer(answer):
+        name = m.group(1).strip().lower()
+        if name not in allowed and name not in allowed_base:
+            issues.append("Cevapta verilmemiş bir kaynak gösterildi: %s" % m.group(1).strip())
+    return issues
+
+
+# ---------------------------------------------------------------- Sayı kontrolü
+NUM_RE = re.compile(r"(?<![\w.,])(\d{1,3}(?:\.\d{3})+|\d+(?:[.,]\d+)?)(?![\w])")
+SAFE_NUMBERS = {"112", "114", "184", "0", "1"}  # acil hatlar ve dilde sık geçen sayılar
+
+
+def _norm_num(s):
+    s = s.strip()
+    if re.fullmatch(r"\d{1,3}(?:\.\d{3})+", s):  # 1.000 -> 1000
+        s = s.replace(".", "")
+    return s.replace(",", ".").rstrip(".").lstrip("0") or "0"
+
+
+def _numbers(text):
+    return {_norm_num(m.group(1)) for m in NUM_RE.finditer(text)}
+
+
+def _sentences(text):
+    # "12. ayda" gibi sıra sayılarında bölme: nokta rakamdan sonra geliyorsa cümle sonu sayılmaz
+    return [s for s in re.split(r"(?<=[^\d\s][.!?])\s+(?=[A-ZÇĞİÖŞÜ\"'(\[*-])|\n+", text) if s.strip()]
+
+
+def check_numbers(answer, texts_by_doc, extra_texts=()):
+    """Kaynak gösterilen cümlelerdeki sayılar kaynak metinde var mı? "Genel bilgi olarak:" sonrası atlanır."""
+    issues = []
+    body = re.split(r"genel bilgi olarak\s*:", answer, flags=re.I)[0]
+    all_nums = set()
+    for t in list(texts_by_doc.values()) + list(extra_texts):
+        all_nums |= _numbers(t)
+    for sent in _sentences(body):
+        cites = [m.group(1).strip().lower() for m in CITE_RE.finditer(sent)]
+        if not cites:
+            continue
+        clean = CITE_RE.sub(" ", sent)
+        clean = re.sub(r"^\s*(\d{1,2}[.)]|[-*•])\s+", " ", clean)  # liste numarası
+        pool = set()
+        for c in cites:
+            for name, txt in texts_by_doc.items():
+                if name.lower() == c or name.lower().rsplit("/", 1)[-1] == c:
+                    pool |= _numbers(txt)
+        if not pool:
+            pool = all_nums
+        else:
+            pool |= {n for t in extra_texts for n in _numbers(t)}
+        for n in _numbers(clean):
+            if n not in pool and n not in SAFE_NUMBERS:
+                issues.append("“%s” sayısı gösterilen kaynakta bulunamadı" % n)
+    return sorted(set(issues))
+
+
+# ---------------------------------------------------------------- Doğrulayıcı (model)
+VERIFY_PROMPT = """Sen titiz bir tıbbi bilgi denetçisisin. Görevin, bir asistanın CEVAP'ındaki iddiaları KAYNAKLAR ile karşılaştırmak.
+
+Kurallar:
+- Yalnızca KAYNAKLAR'da açıkça yazanı doğru kabul et. Kendi bilgini KULLANMA.
+- "Genel bilgi olarak:" ile başlayan bölümü ve 112/114/ALO 184 yönlendirmelerini, "hekime danışın" gibi genel tavsiyeleri değerlendirme.
+- Bir sayı, doz, yaş, süre, tarih, aşı adı ya da hastalık adı KAYNAKLAR'dakinden farklıysa veya KAYNAKLAR'da yoksa bu desteklenmeyen bir iddiadır.
+- Anlamı değiştiren abartı, genelleme veya eklemeler de desteklenmeyen iddiadır.
+- Emin değilsen iddiayı desteklenmeyen sayma.
+
+Sadece şu JSON'u döndür:
+{"desteklenmeyen": ["kısa ifade", ...]}
+Her şey destekleniyorsa: {"desteklenmeyen": []}"""
+
+
+def llm_verify(answer, hits, extra_texts=()):
+    ctx = "\n\n".join("[%s%s]\n%s" % (rel, (", " + loc) if loc else "", txt) for _, rel, loc, txt in hits)
+    for t in extra_texts:
+        ctx += "\n\n[Kullanıcının eklediği dosya]\n" + t[:6000]
+    msgs = [{"role": "system", "content": VERIFY_PROMPT},
+            {"role": "user", "content": "KAYNAKLAR:\n%s\n\n---\nCEVAP:\n%s" % (ctx, answer)}]
+    raw = llm.chat_json(msgs)
+    try:
+        data = json.loads(raw)
+        items = data.get("desteklenmeyen", [])
+        return [str(x).strip()[:200] for x in items if str(x).strip()][:6]
+    except (ValueError, AttributeError):
+        return None  # doğrulayıcı geçerli JSON üretmediyse sonuç belirsiz
+
+
+def verify(answer, hits, extra_texts=(), use_llm=True):
+    """Dönüş: {"status": "ok"|"warn"|"unknown", "issues": [...], "checked": [...]}"""
+    if not answer.strip():
+        return {"status": "unknown", "issues": [], "checked": []}
+    texts_by_doc = {}
+    for _, rel, _, txt in hits:
+        texts_by_doc[rel] = texts_by_doc.get(rel, "") + "\n" + txt
+    names = list(texts_by_doc)
+    issues = check_citations(answer, names) + check_numbers(answer, texts_by_doc, extra_texts)
+    checked = ["kaynak", "sayı"]
+    if use_llm:
+        try:
+            unsupported = llm_verify(answer, hits, extra_texts)
+        except llm.OllamaError:
+            unsupported = None
+        if unsupported is None:
+            return {"status": "warn" if issues else "unknown", "issues": issues, "checked": checked}
+        checked.append("model")
+        issues += ["Kaynakta desteklenmiyor: %s" % x for x in unsupported]
+    return {"status": "warn" if issues else "ok", "issues": issues, "checked": checked}
