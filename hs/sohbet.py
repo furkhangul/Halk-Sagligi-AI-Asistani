@@ -8,7 +8,7 @@ import threading
 import time
 from collections import OrderedDict, defaultdict
 
-from . import ayarlar, denetim, guvenlik, rag, tokenlar
+from . import ayarlar, denetim, guvenlik, llm, rag, tokenlar
 from .okuyucular import SUPPORTED
 
 IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".gif", ".bmp", ".tif", ".tiff")
@@ -151,6 +151,26 @@ def source_labels(hits):
     return labels
 
 
+# Kimlik soruları modele gitmez: hangi model çalışırsa çalışsın aynı, doğru cevap verilir
+IDENTITY_RE = re.compile(
+    r"(^|\b)(sen|siz)\s+kimsin|kimsiniz\b|\b(adın|ismin|adınız|isminiz)\s+ne|"
+    r"hangi\s+(yapay\s+zek[aâ]\s+|dil\s+)?model(i|in|le|e)?\s*(sin|siniz|kullan|ile|misin)|"
+    r"hangi\s+modelsin|seni\s+kim\s+(yaptı|geliştirdi|eğitti|üretti|yarattı)|"
+    r"(gemma|chatgpt|gpt|llama|qwen|bilge|gemini|claude)\s*(mı|mi|mısın|misin|musun|müsün)\b|"
+    r"yapay\s+zek[aâ]\s+mısın|robot\s+musun|kendini\s+tanıt"
+)
+IDENTITY_ANSWER = ("Ben **Halk Sağlığı Asistanı**'yım: halk sağlığı sorularını kurum dokümanlarına dayanarak, "
+                   "kaynağını göstererek cevaplayan bir yapay zekâ asistanıyım. Bu kurum için kuruldum ve "
+                   "verileriniz dışarıya gönderilmeden yerel olarak çalışırım.\n\n"
+                   "Hekim değilim; muayene, tanı ve tedavinin yerini tutmam. Aşılama, bulaşıcı hastalıklar, "
+                   "taramalar, beslenme, anne-çocuk sağlığı ve çevre sağlığı gibi konularda size yardımcı olabilirim.")
+
+
+def is_identity_question(text):
+    t = rag.tr_lower(text or "")
+    return len(t) <= 160 and bool(IDENTITY_RE.search(t))
+
+
 def prepare(raw_history, owner, allow_attachments):
     """Modele gidecek mesajları hazırlar. Dönüş sözlüğü:
     messages, sources, mode ('dokuman'|'genel'|'yok'|'ek'), hits, emergency, extra_texts, fixed_answer"""
@@ -184,6 +204,10 @@ def prepare(raw_history, owner, allow_attachments):
     emergency = denetim.emergency_kind(question) or False
     system = ayarlar.system_prompt() + (STRICT_ADDENDUM if strict else "")
 
+    if not emergency and not last_atts and is_identity_question(question):
+        return {"messages": None, "sources": [], "mode": "kimlik", "hits": [], "emergency": False,
+                "extra_texts": [], "fixed_answer": IDENTITY_ANSWER, "fixed_status": "identity"}
+
     if hits:
         mode = "dokuman"
     elif last_atts:
@@ -198,9 +222,13 @@ def prepare(raw_history, owner, allow_attachments):
         return {"messages": None, "sources": [], "mode": "bulunamadi", "hits": [], "emergency": emergency,
                 "extra_texts": [], "fixed_answer": answer}
 
+    # Model: fotoğraf eklendiyse ve cevap modeli göremiyorsa fotoğraf modeli
+    model = llm.pick_model(has_images=any(a["kind"] == "image" for a in last_atts))
+    cc = lambda t: tokenlar.count_chat(t, model)  # noqa: E731
+
     # Token bütçesi: bağlam = sistem + geçmiş + kaynaklar + ekler + soru + cevap payı
-    budget = ayarlar.get("num_ctx") - ayarlar.get("answer_tokens") - 200
-    budget -= tokenlar.count_chat(system)
+    budget = llm.effective_ctx(model) - ayarlar.get("answer_tokens") - 200
+    budget -= cc(system)
 
     parts = []
     if last_atts:
@@ -224,7 +252,7 @@ def prepare(raw_history, owner, allow_attachments):
             content += NO_DOC_NOTE
         if emergency:
             content += "\n\n(Sistem notu: %s)" % denetim.EMERGENCY_NOTES[emergency]
-        need = tokenlar.count_chat(content) + sum(a["tokens"] for a in last_atts if a["kind"] == "image")
+        need = cc(content) + sum(a["tokens"] for a in last_atts if a["kind"] == "image")
         if need <= budget or len(hits_used) <= 1:
             break
         hits_used = hits_used[:-1]  # sığmıyorsa en zayıf kaynağı çıkar
@@ -245,7 +273,7 @@ def prepare(raw_history, owner, allow_attachments):
             names = [a["name"] for a in atts]
             if names:
                 text += "\n(Bu mesaja eklenen dosya: %s)" % ", ".join(names)
-        n = tokenlar.count_chat(text)
+        n = cc(text)
         if n > budget:
             break
         budget -= n
@@ -253,7 +281,7 @@ def prepare(raw_history, owner, allow_attachments):
     messages = [{"role": "system", "content": system}] + older + [last]
     return {"messages": messages, "sources": source_labels(hits_used), "mode": mode, "hits": hits_used,
             "emergency": emergency, "extra_texts": extra_texts, "fixed_answer": None,
-            "has_images": bool(images)}
+            "has_images": bool(images), "model": model}
 
 
 def cited_sources(answer, sources):

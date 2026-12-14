@@ -317,7 +317,7 @@ class Handler(BaseHTTPRequestHandler):
         if prep["fixed_answer"]:
             answer = prep["fixed_answer"]
             emit({"t": answer})
-            verify = {"status": "fixed", "issues": []}
+            verify = {"status": prep.get("fixed_status", "fixed"), "issues": []}
         else:
             if not LLM_SLOTS.acquire(timeout=1):
                 emit({"phase": "queue"})
@@ -325,7 +325,7 @@ class Handler(BaseHTTPRequestHandler):
                     emit({"error": "Sistem şu anda çok yoğun. Lütfen biraz sonra tekrar deneyin."})
                     return
             try:
-                resp = llm.chat_stream(prep["messages"])
+                resp = llm.chat_stream(prep["messages"], prep.get("model"))
                 with resp:  # bağlantı koparsa resp kapanır ve Ollama üretimi keser
                     for line in resp:
                         if not line.strip():
@@ -487,8 +487,13 @@ class Handler(BaseHTTPRequestHandler):
     def admin_settings_get(self):
         self.require_admin()
         model = ayarlar.get("chat_model")
+        info = llm.model_info(model)
+        ratio = tokenlar.model_ratio(model)
         self.json({"settings": ayarlar.all_panel(), "models": llm.models(),
-                   "vision": "vision" in llm.capabilities(model),
+                   "vision": "vision" in info["caps"],
+                   "vision_models": [m["name"] for m in llm.models() if "vision" in llm.model_info(m["name"])["caps"]],
+                   "ctx": {"trained": info["ctx"], "effective": llm.effective_ctx(model)},
+                   "token_ratio": round(ratio, 3) if ratio else None,
                    "smtp_ok": eposta.configured(), "google_ok": kimlik.google_enabled(),
                    "google_redirect": kimlik.google_redirect_uri(), "tokenizer": tokenlar.available()})
 
@@ -503,8 +508,10 @@ class Handler(BaseHTTPRequestHandler):
                 changes[k] = ayarlar.validate(k, v)
             except ValueError as e:
                 raise HttpError(400, str(e))
-        if "chat_model" in changes and changes["chat_model"] not in {m["name"] for m in llm.models()}:
-            raise HttpError(400, "Bu model Ollama'da kurulu değil")
+        installed = {m["name"] for m in llm.models()}
+        for k in ("chat_model", "vision_model"):
+            if k in changes and changes[k] and changes[k] not in installed:
+                raise HttpError(400, "Bu model Ollama'da kurulu değil: %s" % changes[k])
         reindex = any(k in changes and changes[k] != ayarlar.get(k) for k in ("chunk_tokens", "chunk_overlap_tokens"))
         reload = any(k in changes and changes[k] != ayarlar.get(k) for k in ("chat_model", "num_ctx"))
         for k, v in changes.items():

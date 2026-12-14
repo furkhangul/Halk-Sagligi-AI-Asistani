@@ -323,7 +323,10 @@ async function pageSettings(main) {
   <div class="settings">
   <form class="card" data-section="model"><h2>Model ve doğruluk</h2><p>Halüsinasyonu en aza indirmek için cevaplar kaynaklarla otomatik karşılaştırılır.</p>
     <div class="field"><label for="f_chat_model">Cevap modeli</label><select class="input" id="f_chat_model" data-k="chat_model">${models || `<option>${esc(s.chat_model)}</option>`}</select>
-      <p class="hint">${d.vision ? 'Bu model fotoğraf okuyabilir.' : 'Bu model fotoğraf okuyamaz; fotoğraf ekleri çalışmaz.'}</p></div>
+      <p class="hint">${d.vision ? 'Bu model fotoğraf okuyabilir.' : 'Bu model fotoğraf okuyamaz; fotoğraflı sorular aşağıdaki fotoğraf modeline gider.'}${d.token_ratio ? ` Türkçe metinde bge-m3'e göre ${String(d.token_ratio).replace('.', ',')} kat token harcar (ölçüldü).` : ''}${d.ctx && d.ctx.trained && d.ctx.effective < s.num_ctx ? ` Model ${d.ctx.trained} token bağlamla eğitildiği için bağlam ${d.ctx.effective} ile sınırlanır.` : ''}</p></div>
+    ${d.vision ? '' : `<div class="field"><label for="f_vision_model">Fotoğraf modeli</label><select class="input" id="f_vision_model" data-k="vision_model">
+      <option value=""${s.vision_model ? '' : ' selected'}>Yok (fotoğraf ekleri kapalı)</option>${(d.vision_models || []).map(n => `<option value="${esc(n)}"${n === s.vision_model ? ' selected' : ''}>${esc(n)}</option>`).join('')}</select>
+      <p class="hint">Fotoğraf eklenen sorular bu modelle cevaplanır; diğer sorular cevap modeliyle.</p></div>`}
     ${F.bool('strict_mode', 'Katı mod: yalnızca dokümanlardan cevap ver', s, 'Açıkken dokümanda olmayan sorulara genel bilgiyle cevap verilmez; “dokümanlarda bilgi yok” denir. Yanlış bilgi riski en düşük ayar.')}
     ${F.bool('verify_answers', 'Cevapları model ile doğrula', s, 'Kod ile yapılan kaynak ve sayı kontrolüne ek olarak, model cevabı kaynaklarla karşılaştırır. Cevap başına 10-30 sn ekler.')}
     <div class="form-grid">

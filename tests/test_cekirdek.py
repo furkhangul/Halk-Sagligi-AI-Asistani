@@ -135,6 +135,15 @@ class DenetimTest(unittest.TestCase):
         self.assertEqual(denetim.emergency_kind("Annem nefes alamıyor"), "acil")
         self.assertIsNone(denetim.emergency_kind("Kızamık aşısı kaç doz?"))
 
+    def test_identity(self):
+        for q in ("Sen kimsin?", "Adın ne?", "Hangi modelsin?", "Gemma mısın?", "Seni kim geliştirdi?",
+                  "Hangi yapay zeka modelisin", "ChatGPT misin", "Kendini tanıt"):
+            self.assertTrue(sohbet.is_identity_question(q), q)
+        for q in ("Kızamık aşısı kaç doz?", "Hangi aşı modeli daha etkili?", "Bebeğimin adı ne olsun?",
+                  "Kanser taraması kimlere yapılır?"):
+            self.assertFalse(sohbet.is_identity_question(q), q)
+        self.assertNotIn("Gemma", sohbet.IDENTITY_ANSWER)
+
     def test_citation_check(self):
         ok = "KKK 2 dozdur [Kaynak: asi.docx, Aşı Takvimi]."
         bad = "KKK 2 dozdur [Kaynak: who_rehberi.pdf, s. 4]."

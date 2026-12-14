@@ -28,6 +28,7 @@ STATIC_DEFAULTS = {
 # Admin panelinden değiştirilebilen ayarlar ve varsayılanları
 PANEL_DEFAULTS = {
     "chat_model": "gemma4:12b-it-qat",
+    "vision_model": "gemma4:12b-it-qat",  # cevap modeli fotoğraf okuyamıyorsa fotoğraflı sorular buna gider
     "strict_mode": False,        # True: dokümanda olmayan sorulara genel bilgiyle cevap verilmez
     "verify_answers": True,      # cevap bittikten sonra ikinci bir model geçişiyle kaynaklarla karşılaştır
     "top_k": 5,

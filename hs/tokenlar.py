@@ -15,7 +15,16 @@ from . import ayarlar
 _tok = None
 _lock = threading.Lock()
 _loaded = False
-CHAT_MARGIN = 1.10  # sohbet modelinin tokenizer'ı farklı olduğu için güvenlik payı
+CHAT_MARGIN = 1.10  # sohbet modelinin tokenizer'ı ölçülmediyse kullanılan güvenlik payı
+_ratios = {}        # model -> (modelin token sayısı / bge-m3 token sayısı), açılışta ölçülür
+
+
+def set_model_ratio(model, ratio):
+    _ratios[model] = ratio
+
+
+def model_ratio(model):
+    return _ratios.get(model)
 
 
 def _tokenizer():
@@ -49,8 +58,11 @@ def count(text):
     return len(t.encode(text, add_special_tokens=False).ids)
 
 
-def count_chat(text):
-    return int(count(text) * CHAT_MARGIN) + 4
+def count_chat(text, model=None):
+    """Sohbet modelinin harcayacağı token tahmini: ölçülen oran + %5 pay (ölçülmediyse %10 pay)."""
+    r = _ratios.get(model)
+    factor = r * 1.05 if r else CHAT_MARGIN
+    return int(count(text) * factor) + 4
 
 
 def truncate(text, max_tokens):
