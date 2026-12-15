@@ -88,7 +88,7 @@ function renderLogin(error) {
       <div class="field"><label for="p">Şifre</label><input class="input" id="p" type="password" autocomplete="current-password" required></div>
       <button class="btn btn-primary btn-block" type="submit">Giriş yap</button>
     </form>
-    <p class="hint" style="margin-top:1rem;text-align:center"><a href="/">Sohbete dön</a></p></div></main>`;
+    <p class="hint back-link"><a href="/">Sohbete dön</a></p></div></main>`;
   $('u').focus();
   $('loginForm').addEventListener('submit', async (e) => {
     e.preventDefault(); const btn = e.target.querySelector('button'); btn.disabled = true;
@@ -163,7 +163,7 @@ function breakdown(obj, names) {
   const rows = Object.entries(obj).sort((a, b) => b[1] - a[1]);
   if (!rows.length) return '<p class="hint">Henüz veri yok.</p>';
   return `<ul class="breakdown">${rows.map(([k, v]) => `<li><div class="row"><span>${esc(names[k] || k)}</span><b>${fmtNum(v)} · %${Math.round(v / total * 100)}</b></div>
-    <div class="meter" aria-hidden="true"><i style="width:${(v / total * 100).toFixed(1)}%"></i></div></li>`).join('')}</ul>`;
+    <div class="meter" aria-hidden="true"><i data-w="${(v / total * 100).toFixed(1)}"></i></div></li>`).join('')}</ul>`;
 }
 async function pageOverview(main) {
   const s = await api('/api/admin/stats');
@@ -173,7 +173,7 @@ async function pageOverview(main) {
   <div class="stats">
     <div class="stat"><div class="k">Son 7 gün soru</div><div class="v">${fmtNum(s.chats_7d)}</div><div class="s">90 günde ${fmtNum(s.chats_90d)}</div></div>
     <div class="stat"><div class="k">Kayıtlı kullanıcı</div><div class="v">${fmtNum(s.users)}</div><div class="s">Son 7 günde +${fmtNum(s.users_7d)}</div></div>
-    <div class="stat"><div class="k">Misafir soruları</div><div class="v">%${s.guest_share}</div><div class="s">tüm sorular içinde</div></div>
+    <div class="stat"><div class="k">Misafir soruları</div><div class="v">%${fmtNum(s.guest_share)}</div><div class="s">tüm sorular içinde</div></div>
     <div class="stat"><div class="k">Doğrulama başarısı</div><div class="v">${okRate === null ? '—' : '%' + okRate}</div><div class="s">dokümana dayalı cevaplarda</div></div>
     <div class="stat"><div class="k">Doküman</div><div class="v">${fmtNum(s.docs)}</div><div class="s">${fmtNum(s.chunks)} parça · ${fmtNum(s.tokens)} token</div></div>
     <div class="stat"><div class="k">Acil durum algılanan</div><div class="v">${fmtNum(s.emergency)}</div><div class="s">112 yönlendirmesi yapıldı</div></div>
@@ -181,21 +181,23 @@ async function pageOverview(main) {
   <div class="grid-2">
     <section class="card block" aria-labelledby="dailyT"><h2 id="dailyT">Günlük soru sayısı (son 14 gün)</h2>
       <div class="chart" role="img" aria-label="Son 14 günde günlük soru sayısı. Ayrıntılar aşağıdaki tabloda.">
-        ${s.daily.map(d => `<div class="bar-col"><button type="button" aria-label="${esc(d.day)}: ${d.count} soru"><span class="bar${d.count ? '' : ' zero'}" style="height:${d.count ? Math.max(3, d.count / max * 100) : 1.5}%"></span></button><span class="tip" aria-hidden="true">${esc(d.day)} · ${d.count} soru</span></div>`).join('')}
+        ${s.daily.map(d => `<div class="bar-col"><button type="button" aria-label="${esc(d.day)}: ${fmtNum(d.count)} soru"><span class="bar${d.count ? '' : ' zero'}" data-h="${d.count ? Math.max(3, d.count / max * 100).toFixed(1) : '1.5'}"></span></button><span class="tip" aria-hidden="true">${esc(d.day)} · ${fmtNum(d.count)} soru</span></div>`).join('')}
       </div>
       <div class="axis" aria-hidden="true">${s.daily.map(d => `<span>${esc(d.day)}</span>`).join('')}</div>
       <details class="table-view"><summary>Tablo olarak göster</summary>
         <table class="data"><thead><tr><th scope="col">Gün</th><th scope="col" class="num">Soru</th></tr></thead>
-        <tbody>${s.daily.map(d => `<tr><td>${esc(d.day)}</td><td class="num">${d.count}</td></tr>`).join('')}</tbody></table></details>
+        <tbody>${s.daily.map(d => `<tr><td>${esc(d.day)}</td><td class="num">${fmtNum(d.count)}</td></tr>`).join('')}</tbody></table></details>
     </section>
     <section class="card block" aria-labelledby="modeT"><h2 id="modeT">Cevap kaynağı</h2>${breakdown(s.modes, MODE_NAMES)}
-      <h2 style="margin-top:1.25rem">Doğrulama sonucu</h2>${breakdown(s.verify, VERIFY_NAMES)}</section>
+      <h2 class="sub-head">Doğrulama sonucu</h2>${breakdown(s.verify, VERIFY_NAMES)}</section>
   </div>
   <section class="block" aria-labelledby="useT"><h2 id="useT">Doküman kullanımı</h2>
     <div class="table-wrap"><table class="data"><thead><tr><th scope="col">Doküman</th><th scope="col" class="num">Cevaplarda kullanıldı</th><th scope="col">Son kullanım</th></tr></thead>
     <tbody>${s.doc_usage.length ? s.doc_usage.map(d => `<tr><td>${esc(d.name)}</td><td class="num">${fmtNum(d.count)}</td><td>${esc(d.last || '—')}</td></tr>`).join('')
       : '<tr><td colspan="3">Henüz doküman yok.</td></tr>'}</tbody></table></div>
-    <p class="hint" style="margin-top:.5rem">Hiç kullanılmayan dokümanlar, soruların o konulara gelmediğini ya da dokümanın okunamadığını gösterebilir.</p></section>`;
+    <p class="hint mt-sm">Hiç kullanılmayan dokümanlar, soruların o konulara gelmediğini ya da dokümanın okunamadığını gösterebilir.</p></section>`;
+  main.querySelectorAll('[data-w]').forEach(el => { el.style.width = el.dataset.w + '%'; });
+  main.querySelectorAll('[data-h]').forEach(el => { el.style.height = el.dataset.h + '%'; });
 }
 
 /* ---------- Dokümanlar ---------- */
@@ -229,10 +231,10 @@ function applyStatus(d) {
   $('fileIn').accept = formats.join(',');
   $('docRows').innerHTML = d.docs.length ? d.docs.map(x => `<tr>
     <td><div class="name-cell"><span class="type">${esc(x.type)}</span><span><span class="n">${esc(x.name)}</span>${x.warning ? `<span class="warn-text">${I('warn', 'icon-sm')} ${esc(x.warning)}</span>` : ''}</span></div></td>
-    <td class="num">${x.pages || '—'}</td><td class="num">${fmtNum(x.chunks)}</td><td class="num">${fmtNum(x.tokens)}</td><td class="num">${fmtSize(x.size)}</td><td>${fmtDate(x.added)}</td>
+    <td class="num">${x.pages ? fmtNum(x.pages) : '—'}</td><td class="num">${fmtNum(x.chunks)}</td><td class="num">${fmtNum(x.tokens)}</td><td class="num">${fmtSize(x.size)}</td><td>${fmtDate(x.added)}</td>
     <td><div class="row-actions">
       ${x.chunks ? `<button class="btn btn-ghost" data-view="${esc(x.name)}">İçeriği gör</button>` : ''}
-      <a class="btn btn-ghost" href="/api/admin/file?name=${encodeURIComponent(x.name)}" download>İndir</a>
+      <a class="btn btn-ghost" href="/api/admin/file?name=${esc(encodeURIComponent(x.name))}" download>İndir</a>
       <button class="btn btn-ghost" data-del="${esc(x.name)}" aria-label="${esc(x.name)} dokümanını sil">Sil</button></div></td></tr>`).join('')
     : '<tr><td colspan="7">Henüz doküman yok. Yukarıdaki alandan ekleyin.</td></tr>';
   const ix = d.indexing, box = $('progress');
@@ -278,8 +280,19 @@ async function openDoc(name) {
 function renderChunks(term) {
   const t = term.trim().toLocaleLowerCase('tr');
   const list = chunkData.map((c, i) => [c, i]).filter(([c]) => !t || c.text.toLocaleLowerCase('tr').includes(t));
-  const hl = (s) => { const e = esc(s); if (!t) return e; const re = new RegExp(esc(t).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'); return e.replace(re, m => `<mark>${m}</mark>`); };
-  $('chunks').innerHTML = list.length ? list.slice(0, 300).map(([c, i]) => `<article class="chunk"><header><span>Parça ${i + 1}</span>${c.loc ? `<span>· ${esc(c.loc)}</span>` : ''}<span>· ${c.tokens || '?'} token</span></header><pre>${hl(c.text)}</pre></article>`).join('')
+  const hl = (s) => {
+    const raw = String(s ?? '');
+    if (!t) return esc(raw);
+    const re = new RegExp(t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+    let out = '', last = 0, m;
+    while ((m = re.exec(raw)) !== null) {
+      out += esc(raw.slice(last, m.index)) + `<mark>${esc(m[0])}</mark>`;
+      last = m.index + m[0].length;
+      if (!m[0].length) break;
+    }
+    return out + esc(raw.slice(last));
+  };
+  $('chunks').innerHTML = list.length ? list.slice(0, 300).map(([c, i]) => `<article class="chunk"><header><span>Parça ${i + 1}</span>${c.loc ? `<span>· ${esc(c.loc)}</span>` : ''}<span>· ${c.tokens ? fmtNum(c.tokens) : '?'} token</span></header><pre>${hl(c.text)}</pre></article>`).join('')
     : '<p class="hint">Eşleşen parça yok.</p>';
 }
 $('chunkSearch').addEventListener('input', e => renderChunks(e.target.value));
@@ -305,8 +318,8 @@ function renderUsers(users) {
     <td><strong>${esc(u.name)}</strong><br><span class="hint">${esc(u.email)}</span></td>
     <td>${u.google ? 'Google' : 'E-posta kodu'}</td><td>${esc(u.created)}</td><td>${esc(u.last_login || '—')}</td><td class="num">${fmtNum(u.chats)}</td>
     <td>${u.disabled ? '<span class="badge badge-danger">Devre dışı</span>' : '<span class="badge badge-ok">Etkin</span>'}</td>
-    <td><div class="row-actions"><button class="btn btn-ghost" data-act="${u.disabled ? 'enable' : 'disable'}" data-id="${u.id}" data-email="${esc(u.email)}">${u.disabled ? 'Etkinleştir' : 'Devre dışı bırak'}</button>
-      <button class="btn btn-ghost" data-act="delete" data-id="${u.id}" data-email="${esc(u.email)}" aria-label="${esc(u.email)} hesabını sil">Sil</button></div></td></tr>`).join('')
+    <td><div class="row-actions"><button class="btn btn-ghost" data-act="${u.disabled ? 'enable' : 'disable'}" data-id="${esc(u.id)}" data-email="${esc(u.email)}">${u.disabled ? 'Etkinleştir' : 'Devre dışı bırak'}</button>
+      <button class="btn btn-ghost" data-act="delete" data-id="${esc(u.id)}" data-email="${esc(u.email)}" aria-label="${esc(u.email)} hesabını sil">Sil</button></div></td></tr>`).join('')
     : '<tr><td colspan="7">Henüz kayıtlı kullanıcı yok.</td></tr>';
 }
 
@@ -323,7 +336,7 @@ async function pageSettings(main) {
   <div class="settings">
   <form class="card" data-section="model"><h2>Model ve doğruluk</h2><p>Halüsinasyonu en aza indirmek için cevaplar kaynaklarla otomatik karşılaştırılır.</p>
     <div class="field"><label for="f_chat_model">Cevap modeli</label><select class="input" id="f_chat_model" data-k="chat_model">${models || `<option>${esc(s.chat_model)}</option>`}</select>
-      <p class="hint">${d.vision ? 'Bu model fotoğraf okuyabilir.' : 'Bu model fotoğraf okuyamaz; fotoğraflı sorular aşağıdaki fotoğraf modeline gider.'}${d.token_ratio ? ` Türkçe metinde bge-m3'e göre ${String(d.token_ratio).replace('.', ',')} kat token harcar (ölçüldü).` : ''}${d.ctx && d.ctx.trained && d.ctx.effective < s.num_ctx ? ` Model ${d.ctx.trained} token bağlamla eğitildiği için bağlam ${d.ctx.effective} ile sınırlanır.` : ''}</p></div>
+      <p class="hint">${d.vision ? 'Bu model fotoğraf okuyabilir.' : 'Bu model fotoğraf okuyamaz; fotoğraflı sorular aşağıdaki fotoğraf modeline gider.'}${d.token_ratio ? ` Türkçe metinde bge-m3'e göre ${esc(String(d.token_ratio).replace('.', ','))} kat token harcar (ölçüldü).` : ''}${d.ctx && d.ctx.trained && d.ctx.effective < s.num_ctx ? ` Model ${fmtNum(d.ctx.trained)} token bağlamla eğitildiği için bağlam ${fmtNum(d.ctx.effective)} ile sınırlanır.` : ''}</p></div>
     ${d.vision ? '' : `<div class="field"><label for="f_vision_model">Fotoğraf modeli</label><select class="input" id="f_vision_model" data-k="vision_model">
       <option value=""${s.vision_model ? '' : ' selected'}>Yok (fotoğraf ekleri kapalı)</option>${(d.vision_models || []).map(n => `<option value="${esc(n)}"${n === s.vision_model ? ' selected' : ''}>${esc(n)}</option>`).join('')}</select>
       <p class="hint">Fotoğraf eklenen sorular bu modelle cevaplanır; diğer sorular cevap modeliyle.</p></div>`}
@@ -358,7 +371,7 @@ async function pageSettings(main) {
   <form class="card" data-section="mail"><h2>E-posta (Gmail, ücretsiz)</h2>
     <p>Giriş kodları ve giriş bildirimleri bu hesaptan gönderilir. Gmail günde 500 e-postaya kadar ücretsizdir. Durum: ${d.smtp_ok ? '<span class="badge badge-ok">Ayarlı</span>' : '<span class="badge badge-warn">Ayarlanmadı</span>'}</p>
     <ol class="steps"><li>Gönderici Gmail hesabında <strong>2 Adımlı Doğrulama</strong>'yı açın.</li>
-      <li><a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener">myaccount.google.com/apppasswords</a> adresinde “Halk Sağlığı” adıyla bir <strong>uygulama şifresi</strong> oluşturun.</li>
+      <li><a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener noreferrer">myaccount.google.com/apppasswords</a> adresinde “Halk Sağlığı” adıyla bir <strong>uygulama şifresi</strong> oluşturun.</li>
       <li>16 karakterlik şifreyi aşağıya girin ve kaydedin, ardından deneme e-postası gönderin.</li></ol>
     <div class="form-grid">
       ${F.text('smtp_user', 'Gmail adresi', s, '', 'email', 'ornek@gmail.com')}
@@ -367,12 +380,12 @@ async function pageSettings(main) {
       ${F.text('smtp_host', 'SMTP sunucusu', s)}
       ${F.num('smtp_port', 'Port', s, '1', '465 (SSL) önerilir.')}
     </div>
-    <div class="card-foot"><input class="input" id="testTo" type="email" placeholder="Deneme alıcısı" aria-label="Deneme e-postası alıcısı" style="max-width:260px">
+    <div class="card-foot"><input class="input test-mail-in" id="testTo" type="email" placeholder="Deneme alıcısı" aria-label="Deneme e-postası alıcısı">
       <button class="btn btn-ghost" type="button" id="testMail">Deneme e-postası gönder</button><button class="btn btn-primary" type="submit">Kaydet</button></div></form>
 
   <form class="card" data-section="google"><h2>Google ile giriş (ücretsiz)</h2>
     <p>Durum: ${d.google_ok ? '<span class="badge badge-ok">Ayarlı</span>' : '<span class="badge badge-warn">Ayarlanmadı</span>'}</p>
-    <ol class="steps"><li><a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener">Google Cloud Console › Kimlik bilgileri</a>'nde yeni bir proje açın.</li>
+    <ol class="steps"><li><a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener noreferrer">Google Cloud Console › Kimlik bilgileri</a>'nde yeni bir proje açın.</li>
       <li>“OAuth izin ekranı”nı <strong>Harici</strong> olarak yapılandırın (uygulama adı, destek e-postası).</li>
       <li>“Kimlik bilgisi oluştur › OAuth istemci kimliği › Web uygulaması” seçin.</li>
       <li>“Yetkili yönlendirme URI'leri”ne aşağıdaki adresi ekleyin.</li>
@@ -409,15 +422,19 @@ async function pageSettings(main) {
 /* ---------- Hesap ---------- */
 async function pageAccount(main) {
   main.innerHTML = `<div class="page-head"><div><h1>Hesap</h1><p>Yönetici şifresini değiştirin. Diğer cihazlardaki oturumlar kapatılır.</p></div></div>
-    <div class="card" style="max-width:460px">${passwordForm(false)}</div>
-    <div class="alert alert-info" style="max-width:460px;margin-top:1rem">${I('info')}<span>Şifreyi unutursanız sunucunun bulunduğu bilgisayarda <code>python3 app.py --admin-sifre-sifirla</code> komutunu çalıştırın.</span></div>`;
+    <div class="card narrow-card">${passwordForm(false)}</div>
+    <div class="alert alert-info narrow-card mt-md">${I('info')}<span>Şifreyi unutursanız sunucunun bulunduğu bilgisayarda <code>python3 app.py --admin-sifre-sifirla</code> komutunu çalıştırın.</span></div>`;
   bindPasswordForm(() => pageAccount(main));
 }
 
 /* ---------- Başlat ---------- */
 async function boot() {
   let me;
-  try { me = await (await fetch('/api/me')).json(); } catch { renderLogin('Sunucuya ulaşılamadı'); return; }
+  try {
+    const r = await fetch('/api/me');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    me = await r.json();
+  } catch { renderLogin('Sunucuya ulaşılamadı'); return; }
   if (!me.user || me.user.role !== 'admin') { renderLogin(); return; }
   if (me.user.must_change) { renderChangePassword(true); return; }
   renderShell(); route();

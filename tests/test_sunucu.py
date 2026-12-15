@@ -49,7 +49,7 @@ class SunucuTest(unittest.TestCase):
         rag.refresh_search()
         cls.tmp.cleanup()
 
-    def req(self, method, path, body=None, cookie=None, csrf=True, raw=None):
+    def req(self, method, path, body=None, cookie=None, csrf=True, raw=None, extra_headers=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         headers = {}
         if csrf:
@@ -59,6 +59,8 @@ class SunucuTest(unittest.TestCase):
         data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
         if data is not None:
             headers["Content-Type"] = "application/json"
+        if extra_headers:
+            headers.update(extra_headers)
         c.request(method, path, body=data, headers=headers)
         r = c.getresponse()
         payload = r.read()
@@ -77,9 +79,20 @@ class SunucuTest(unittest.TestCase):
     def test_01_pages_and_headers(self):
         st, _, r = self.req("GET", "/", csrf=False)
         self.assertEqual(st, 200)
-        self.assertIn("frame-ancestors 'none'", r.getheader("Content-Security-Policy"))
+        csp = r.getheader("Content-Security-Policy")
+        self.assertIn("frame-ancestors 'none'", csp)
+        self.assertNotIn("unsafe-inline", csp)
         self.assertEqual(r.getheader("X-Content-Type-Options"), "nosniff")
-        self.assertEqual(self.req("GET", "/admin", csrf=False)[0], 200)
+        self.assertEqual(r.getheader("Cross-Origin-Opener-Policy"), "same-origin")
+        self.assertEqual(r.getheader("Cross-Origin-Resource-Policy"), "same-origin")
+        self.assertIsNone(r.getheader("Strict-Transport-Security"))
+        st_https, _, r_https = self.req("GET", "/", csrf=False, extra_headers={"X-Forwarded-Proto": "https"})
+        self.assertEqual(st_https, 200)
+        self.assertIn("max-age=", r_https.getheader("Strict-Transport-Security") or "")
+        st_adm, _, r_adm = self.req("GET", "/admin", csrf=False)
+        self.assertEqual(st_adm, 200)
+        self.assertEqual(r_adm.getheader("Cache-Control"), "no-store")
+        self.assertEqual(self.req("GET", "/static/admin.css", csrf=False)[0], 200)
 
     def test_02_static_traversal(self):
         self.assertEqual(self.req("GET", "/static/../app.py", csrf=False)[0], 404)
@@ -103,6 +116,11 @@ class SunucuTest(unittest.TestCase):
             self.assertEqual(self.req("GET", path, csrf=False)[0], 401, path)
 
     def test_06_default_password_must_be_changed(self):
+        # Uzaktan varsayılan admin/admin ile giriş engellenir
+        st_rem, _, _ = self.req("POST", "/api/auth/admin", {"username": "admin", "password": "admin"},
+                                extra_headers={"CF-Connecting-IP": "203.0.113.5"})
+        self.assertEqual(st_rem, 403)
+
         cookie, body = self.login_admin()
         self.assertTrue(body["must_change"])
         st, body, _ = self.req("GET", "/api/admin/status", cookie=cookie, csrf=False)
@@ -110,27 +128,40 @@ class SunucuTest(unittest.TestCase):
         self.assertTrue(body.get("must_change"))
         st, body, _ = self.req("POST", "/api/admin/password", {"current": "admin", "new": "zayif"}, cookie=cookie)
         self.assertEqual(st, 400)
-        st, body, _ = self.req("POST", "/api/admin/password",
-                               {"current": "admin", "new": "Test-Sifresi-2026!"}, cookie=cookie)
+        st, body, r_pw = self.req("POST", "/api/admin/password",
+                                  {"current": "admin", "new": "Test-Sifresi-2026!"}, cookie=cookie)
         self.assertEqual(st, 200, body)
+        # Şifre değişiminde oturum belirteci yenilenir; eski belirteç geçersiz olur
+        old_cookie = cookie
+        self.assertEqual(self.req("GET", "/api/admin/status", cookie=old_cookie, csrf=False)[0], 401)
+        cookie = r_pw.getheader("Set-Cookie").split(";")[0]
+        self.assertNotEqual(cookie, old_cookie)
         st, body, _ = self.req("GET", "/api/admin/doc?name=gizli_rehber.pdf", cookie=cookie, csrf=False)
         self.assertEqual(st, 200)
         self.assertIn("GİZLİ İÇERİK", json.dumps(body, ensure_ascii=False))  # admin içeriği görür
 
-        # yol aşımı denemeleri
+        # yol aşımı ve boş dosya denemeleri
         st, _, _ = self.req("GET", "/api/admin/file?name=../../app.py", cookie=cookie, csrf=False)
         self.assertEqual(st, 404)
         st, _, _ = self.req("POST", "/api/admin/upload?name=../../kotu.py", cookie=cookie, raw=b"x")
+        self.assertEqual(st, 400)
+        st, _, _ = self.req("POST", "/api/admin/upload?name=bos.txt", cookie=cookie, raw=b"")
         self.assertEqual(st, 400)
         st, _, _ = self.req("POST", "/api/admin/delete", {"name": "../app.py"}, cookie=cookie)
         self.assertEqual(st, 404)
         self.assertTrue(os.path.exists(os.path.join(ayarlar.BASE, "app.py")))
 
-        # geçerli yükleme dokümanlar klasörüne yazılır
+        # geçerli yükleme dokümanlar klasörüne yazılır; HTML indirmede octet-stream verilir
         st, _, _ = self.req("POST", "/api/admin/upload?name=" + "not%C3%B6rnek.txt", cookie=cookie,
                             raw="Deneme içeriği".encode())
         self.assertEqual(st, 200)
         self.assertTrue(os.path.exists(os.path.join(ayarlar.DOCS_DIR, "notörnek.txt")))
+        st, _, _ = self.req("POST", "/api/admin/upload?name=sayfa.html", cookie=cookie, raw=b"<h1>Test</h1>")
+        self.assertEqual(st, 200)
+        st_dl, _, r_dl = self.req("GET", "/api/admin/file?name=sayfa.html", cookie=cookie, csrf=False)
+        self.assertEqual(st_dl, 200)
+        self.assertEqual(r_dl.getheader("Content-Type"), "application/octet-stream")
+        self.assertIn("attachment;", r_dl.getheader("Content-Disposition") or "")
 
         # geçersiz ayar reddedilir, geçerli ayar kaydedilir, gizli değer geri dönmez
         st, _, _ = self.req("POST", "/api/admin/settings", {"top_k": 999}, cookie=cookie)
@@ -180,7 +211,51 @@ class SunucuTest(unittest.TestCase):
         self.assertEqual(self.req("POST", "/api/chat", raw=b"{bozuk")[0], 400)
         self.assertEqual(self.req("POST", "/api/chat", {"messages": "x"})[0], 400)
         self.assertEqual(self.req("POST", "/api/auth/email/start", {"email": "gecersiz"})[0], 400)
+        self.assertEqual(self.req("POST", "/api/auth/admin", {"username": ["admin"], "password": 123})[0], 401)
         self.assertEqual(self.req("GET", "/yok", csrf=False)[0], 404)
+
+    def test_09_security_hardening(self):
+        # Negatif Content-Length (boyut sınırı atlatma / OOM) ve Transfer-Encoding reddedilir
+        import socket as sock
+        with sock.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+            s.sendall(b"POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1\r\nX-HS: 1\r\nContent-Length: -1\r\n\r\n")
+            resp = s.recv(4096)
+            self.assertIn(b" 400 ", resp.splitlines()[0])
+
+        with sock.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+            s.sendall(b"POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1\r\nX-HS: 1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+            resp = s.recv(4096)
+            self.assertIn(b" 400 ", resp.splitlines()[0])
+
+        # Desteklenmeyen HTTP yöntemleri güvenlik başlıklarıyla 405 döner
+        for method in ("PUT", "DELETE", "PATCH", "OPTIONS", "TRACE"):
+            st, _, r = self.req(method, "/", csrf=False)
+            self.assertEqual(st, 405, method)
+            self.assertEqual(r.getheader("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(self.req("HEAD", "/auth/google", csrf=False)[0], 405)
+        self.assertEqual(self.req("POST", "/static/sohbet.js", {})[0], 404)
+
+        # Derinlemesine CSRF: çapraz kaynak Origin veya Sec-Fetch-Site reddedilir
+        st_ori, _, _ = self.req("POST", "/api/auth/logout", {},
+                                extra_headers={"Origin": "https://evil.example"})
+        self.assertEqual(st_ori, 403)
+        st_sfs, _, _ = self.req("POST", "/api/auth/logout", {},
+                                extra_headers={"Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(st_sfs, 403)
+
+        # Misafir kapalıyken /api/docs kimlik doğrulaması ister
+        vt.set_setting("guest_enabled", False)
+        try:
+            self.assertEqual(self.req("GET", "/api/docs", csrf=False)[0], 401)
+        finally:
+            vt.set_setting("guest_enabled", True)
+
+        # Google geri dönüş hatasında ham mesaj yerine yalnızca kapalı kod kullanılır
+        st_cb, _, r_cb = self.req("GET", "/auth/google/callback?state=sahte&code=abc", csrf=False)
+        self.assertEqual(st_cb, 302)
+        loc = r_cb.getheader("Location") or ""
+        self.assertEqual(loc, "/?giris=hata&kod=dogrulanamadi")
+        self.assertNotIn("mesaj=", loc)
 
 
 if __name__ == "__main__":

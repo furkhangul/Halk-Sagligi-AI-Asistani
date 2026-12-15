@@ -6,6 +6,8 @@
 """
 import json
 import os
+import re
+import urllib.parse
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DOCS_DIR = os.path.join(BASE, "dokumanlar")
@@ -102,8 +104,12 @@ def all_panel(mask_secrets=True):
     return out
 
 
+_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/\-]{1,120}$")
+
+
 def validate(key, value):
     """Panelden gelen bir değeri doğrular ve doğru türe çevirir. Geçersizse ValueError."""
+    from . import guvenlik
     if key not in PANEL_DEFAULTS:
         raise ValueError("Bilinmeyen ayar: %s" % key)
     default = PANEL_DEFAULTS[key]
@@ -117,19 +123,52 @@ def validate(key, value):
             raise ValueError("%s sayı olmalı" % key)
         if not lo <= v <= hi:
             raise ValueError("%s %s ile %s arasında olmalı" % (key, lo, hi))
+        if key == "smtp_port" and v not in guvenlik.SMTP_ALLOWED_PORTS:
+            raise ValueError("SMTP portu yalnızca 25, 465, 587 veya 2525 olabilir")
         return v
     if isinstance(default, bool):
         if not isinstance(value, bool):
             raise ValueError("%s açık/kapalı olmalı" % key)
         return value
-    if not isinstance(value, str) or len(value) > 500:
+    if not isinstance(value, str) or len(value) > 500 or guvenlik.has_ctrl(value):
         raise ValueError("%s geçersiz" % key)
     value = value.strip()
     if key == "public_url":
-        if not value.startswith(("http://", "https://")):
-            raise ValueError("Genel adres http:// ya da https:// ile başlamalı")
+        if any(c.isspace() for c in value):
+            raise ValueError("Genel adres boşluk içeremez")
+        parsed = urllib.parse.urlparse(value)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError("Genel adres geçerli bir http:// ya da https:// adresi olmalı")
+        if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+            raise ValueError("Genel adres kimlik bilgisi, sorgu ya da parça içeremez")
         value = value.rstrip("/")
+    elif key == "smtp_host":
+        value = guvenlik.validate_smtp_host(value)
+    elif key == "smtp_user":
+        if value and not guvenlik.valid_email(value):
+            raise ValueError("Geçerli bir gönderici e-posta adresi girin")
+    elif key == "smtp_from_name":
+        if len(value) > 100:
+            raise ValueError("Gönderen adı en fazla 100 karakter olabilir")
+    elif key in ("google_client_id", "google_client_secret"):
+        if any(c.isspace() for c in value):
+            raise ValueError("%s boşluk içeremez" % key)
+    elif key in ("chat_model", "vision_model"):
+        if value and not _MODEL_RE.match(value):
+            raise ValueError("Geçersiz model adı")
     return value
+
+
+def validate_cross(changes):
+    """Ayarlar arası tutarlılık kurallarını doğrular."""
+    chunk = changes.get("chunk_tokens", get("chunk_tokens"))
+    overlap = changes.get("chunk_overlap_tokens", get("chunk_overlap_tokens"))
+    if overlap >= chunk:
+        raise ValueError("Parça örtüşmesi parça boyutundan küçük olmalı")
+    ctx = changes.get("num_ctx", get("num_ctx"))
+    ans = changes.get("answer_tokens", get("answer_tokens"))
+    if ans > ctx - 1024:
+        raise ValueError("En uzun cevap, bağlam penceresinden en az 1024 token küçük olmalı")
 
 
 def system_prompt():

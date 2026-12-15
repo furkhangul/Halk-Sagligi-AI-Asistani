@@ -14,7 +14,7 @@ import time
 from array import array
 from collections import Counter, defaultdict
 
-from . import ayarlar, llm, tokenlar
+from . import ayarlar, guvenlik, llm, okuyucular, tokenlar
 from .okuyucular import READERS, SUPPORTED
 
 try:
@@ -25,16 +25,8 @@ except ImportError:  # numpy yoksa saf Python ile aranır (daha yavaş ama çal�
 INDEX_VERSION = 3
 
 # ---------------------------------------------------------------- Okuma
-def read_file(path):
-    ext = os.path.splitext(path)[1].lower()
-    if ext not in READERS:
-        return [], "Desteklenmeyen dosya türü"
-    try:
-        return READERS[ext](path)
-    except ImportError as e:
-        return [], "Okuma kütüphanesi eksik (%s): kurulum.command'ı çalıştırın" % e.name
-    except Exception as e:  # bozuk dosya tüm indekslemeyi durdurmasın
-        return [], "Dosya okunamadı: %s" % (str(e)[:120] or type(e).__name__)
+def read_file(path, strict_limits=False):
+    return okuyucular.read_file(path, strict_limits=strict_limits)
 
 
 # ---------------------------------------------------------------- Parçalama (token bazlı)
@@ -159,14 +151,31 @@ def _unpack(s):
 
 def save_index():
     os.makedirs(ayarlar.DATA_DIR, exist_ok=True)
+    try:
+        if os.path.abspath(ayarlar.DATA_DIR) == os.path.abspath(os.path.join(ayarlar.BASE, "veri")):
+            os.chmod(ayarlar.DATA_DIR, 0o700)
+    except OSError:
+        pass
     with INDEX_LOCK:
         data = {"version": INDEX_VERSION, "files": {
             rel: dict(d, chunks=[dict(c, vec=_pack(c["vec"])) for c in d["chunks"]])
             for rel, d in INDEX.items()}}
     tmp = ayarlar.INDEX_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
-    os.replace(tmp, ayarlar.INDEX_FILE)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, ayarlar.INDEX_FILE)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def load_index():
@@ -254,13 +263,19 @@ def search(queries, k=None):
 # ---------------------------------------------------------------- İndeksleme
 def scan_docs():
     found = {}
+    root_real = os.path.realpath(ayarlar.DOCS_DIR)
     for root, dirs, names in os.walk(ayarlar.DOCS_DIR):
-        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        dirs[:] = [d for d in dirs if not d.startswith(".") and not os.path.islink(os.path.join(root, d))]
         for n in sorted(names):
             if n.startswith((".", "~$")) or n.lower() == "beni_oku.md":
                 continue
             if os.path.splitext(n)[1].lower() in SUPPORTED:
                 path = os.path.join(root, n)
+                if os.path.islink(path):
+                    continue
+                real_p = os.path.realpath(path)
+                if not real_p.startswith(root_real + os.sep):
+                    continue
                 found[os.path.relpath(path, ayarlar.DOCS_DIR)] = path
     return found
 
@@ -394,11 +409,16 @@ def doc_chunks(rel):
 
 def safe_doc_path(name):
     """Dışarıdan gelen dosya adını dokumanlar/ içinde güvenli bir yola çevirir; değilse None."""
-    if not isinstance(name, str) or "\x00" in name:
+    if not isinstance(name, str) or not name or len(name) > 255 or guvenlik.has_ctrl(name):
         return None
     parts = [p for p in name.replace("\\", "/").split("/") if p not in ("", ".", "..")]
-    if not parts or parts[-1].startswith(".") or os.path.splitext(parts[-1])[1].lower() not in SUPPORTED:
+    if not parts or any(p.startswith(".") or p.startswith("~$") or len(p) > 200 for p in parts):
+        return None
+    if parts[-1].lower() == "beni_oku.md" or os.path.splitext(parts[-1])[1].lower() not in SUPPORTED:
         return None
     root = os.path.realpath(ayarlar.DOCS_DIR)
-    path = os.path.realpath(os.path.join(root, *parts))
+    candidate = os.path.join(root, *parts)
+    if os.path.islink(candidate):
+        return None
+    path = os.path.realpath(candidate)
     return path if path.startswith(root + os.sep) else None

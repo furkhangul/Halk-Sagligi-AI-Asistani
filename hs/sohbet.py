@@ -14,8 +14,12 @@ from .okuyucular import SUPPORTED
 IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".gif", ".bmp", ".tif", ".tiff")
 ATTACH_EXT = IMAGE_EXT + SUPPORTED
 MAX_ATTACH_MB = 15
+MAX_CONVERTED_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_IMAGE_PIXELS = 64_000_000
+MAX_IMAGE_DIM = 16000
 IMAGE_TOKENS = 300          # Gemma bir görseli yaklaşık bu kadar tokenle temsil eder
 MAX_MESSAGE_CHARS = 8000
+MAX_SEARCH_QUERY_CHARS = 1500
 MAX_HISTORY = 30
 
 # ---------------------------------------------------------------- Ekler (bellekte, 2 saat)
@@ -23,6 +27,26 @@ _ATT = OrderedDict()
 _ATT_LOCK = threading.Lock()
 ATT_TTL = 2 * 3600
 ATT_MAX = 300
+ATT_PER_OWNER = 15
+ATT_MAX_BYTES = 100 * 1024 * 1024
+
+_SAFE_ATTACH_WARN_PREFIXES = (
+    "Şifreli PDF",
+    "Metin okunamadı",
+    "Desteklenmeyen dosya türü",
+    "Dosya güvenlik sınırlarını aşıyor",
+    "Dosyada okunabilir metin",
+)
+
+_PROMPT_TAG_RE = re.compile(
+    r"<(/?\s*(?:kaynak_dokumanlar|kullanici_dosyasi|kullanici_sorusu|kaynaklar|cevap|sistem_notu)\b[^>]*>)",
+    re.IGNORECASE,
+)
+
+
+def _neutralize_tags(text):
+    """Prompt sınır etiketlerinin veri içinden taklit edilmesini önler."""
+    return _PROMPT_TAG_RE.sub(r"[\1", text or "")
 
 
 class ChatError(Exception):
@@ -31,22 +55,69 @@ class ChatError(Exception):
         self.status = status
 
 
-def _gc():
+def _item_bytes(item):
+    if item.get("kind") == "image":
+        return len(item.get("image", ""))
+    return len(item.get("text", "").encode("utf-8", errors="ignore"))
+
+
+def _gc(owner=None):
     now = time.time()
     for k in [k for k, v in _ATT.items() if v["expires"] < now]:
         del _ATT[k]
-    while len(_ATT) > ATT_MAX:
-        _ATT.popitem(last=False)
+    if owner is not None:
+        owner_keys = [k for k, v in _ATT.items() if v["owner"] == owner]
+        while len(owner_keys) >= ATT_PER_OWNER:
+            old = owner_keys.pop(0)
+            _ATT.pop(old, None)
+    total_bytes = sum(_item_bytes(v) for v in _ATT.values())
+    while len(_ATT) >= ATT_MAX or total_bytes > ATT_MAX_BYTES:
+        if not _ATT:
+            break
+        _, evicted = _ATT.popitem(last=False)
+        total_bytes -= _item_bytes(evicted)
+
+
+def _check_image_dimensions(abs_path):
+    """Görsel sıkıştırma bombalarını önlemek için piksel boyutlarını sips ile ön-denetimden geçirir."""
+    try:
+        res = subprocess.run(
+            ["/usr/bin/sips", "-g", "pixelWidth", "-g", "pixelHeight", abs_path],
+            capture_output=True, timeout=15, check=True,
+            env={"PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"},
+        )
+        out = res.stdout.decode("utf-8", errors="ignore")
+        w_m = re.search(r"pixelWidth:\s*(\d+)", out)
+        h_m = re.search(r"pixelHeight:\s*(\d+)", out)
+        if w_m and h_m:
+            w, h = int(w_m.group(1)), int(h_m.group(1))
+            if w <= 0 or h <= 0 or w > MAX_IMAGE_DIM or h > MAX_IMAGE_DIM or w * h > MAX_IMAGE_PIXELS:
+                raise ChatError("Görsel boyutları güvenlik sınırını aşıyor")
+    except ChatError:
+        raise
+    except (OSError, subprocess.SubprocessError):
+        raise ChatError("Görsel okunamadı. JPG, PNG ya da HEIC deneyin.")
 
 
 def _image_to_jpeg_b64(path):
     """macOS'un yerleşik sips aracıyla görseli en fazla 1536 px JPEG'e çevirir (HEIC dahil)."""
-    out = path + ".jpg"
+    abs_path = os.path.abspath(path)
+    _check_image_dimensions(abs_path)
+    out = abs_path + ".jpg"
     try:
-        subprocess.run(["/usr/bin/sips", "-s", "format", "jpeg", "-s", "formatOptions", "85",
-                        "-Z", "1536", path, "--out", out], capture_output=True, timeout=60, check=True)
+        subprocess.run(
+            ["/usr/bin/sips", "-s", "format", "jpeg", "-s", "formatOptions", "85",
+             "-Z", "1536", abs_path, "--out", out],
+            capture_output=True, timeout=30, check=True,
+            env={"PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"},
+        )
         with open(out, "rb") as f:
-            return base64.b64encode(f.read()).decode("ascii")
+            raw = f.read(MAX_CONVERTED_IMAGE_BYTES + 1)
+        if len(raw) > MAX_CONVERTED_IMAGE_BYTES or raw[:3] != b"\xff\xd8\xff":
+            raise ChatError("Görsel dönüştürülemedi")
+        return base64.b64encode(raw).decode("ascii")
+    except ChatError:
+        raise
     except (OSError, subprocess.SubprocessError):
         raise ChatError("Görsel okunamadı. JPG, PNG ya da HEIC deneyin.")
     finally:
@@ -54,18 +125,36 @@ def _image_to_jpeg_b64(path):
             os.remove(out)
 
 
-def _looks_like_image(data):
-    return (data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n" or data[:4] == b"RIFF"
-            or data[4:12] in (b"ftypheic", b"ftypheix", b"ftypmif1", b"ftyphevc") or data[:3] == b"GIF"
-            or data[:2] == b"BM" or data[:4] in (b"II*\x00", b"MM\x00*"))
+def _looks_like_image(data, ext=None):
+    if not data or len(data) < 4:
+        return False
+    checks = {
+        ".jpg": lambda b: b[:3] == b"\xff\xd8\xff",
+        ".jpeg": lambda b: b[:3] == b"\xff\xd8\xff",
+        ".png": lambda b: b[:8] == b"\x89PNG\r\n\x1a\n",
+        ".webp": lambda b: len(b) >= 12 and b[:4] == b"RIFF" and b[8:12] == b"WEBP",
+        ".heic": lambda b: len(b) >= 12 and b[4:12] in (b"ftypheic", b"ftypheix", b"ftypmif1", b"ftyphevc", b"ftypmsf1"),
+        ".heif": lambda b: len(b) >= 12 and b[4:12] in (b"ftypheic", b"ftypheix", b"ftypmif1", b"ftyphevc", b"ftypmsf1"),
+        ".gif": lambda b: b[:6] in (b"GIF87a", b"GIF89a"),
+        ".bmp": lambda b: b[:2] == b"BM",
+        ".tif": lambda b: b[:4] in (b"II*\x00", b"MM\x00*"),
+        ".tiff": lambda b: b[:4] in (b"II*\x00", b"MM\x00*"),
+    }
+    if ext:
+        fn = checks.get(ext.lower())
+        return bool(fn and fn(data))
+    return any(fn(data) for fn in checks.values())
 
 
 def add_attachment(name, data, owner):
     """Kullanıcının sohbete eklediği dosyayı işler. Dönüş: istemciye gösterilecek özet."""
-    name = os.path.basename((name or "dosya").replace("\\", "/"))[:120]
+    raw_name = guvenlik.strip_ctrl(name or "dosya")
+    name = os.path.basename(raw_name.replace("\\", "/"))[:120] or "dosya"
     ext = os.path.splitext(name)[1].lower()
     if ext not in ATTACH_EXT:
         raise ChatError("Bu dosya türü eklenemez")
+    if not data:
+        raise ChatError("Dosya boş")
     if len(data) > MAX_ATTACH_MB * 1024 * 1024:
         raise ChatError("Dosya en fazla %d MB olabilir" % MAX_ATTACH_MB, 413)
     with tempfile.TemporaryDirectory() as tmp:
@@ -73,20 +162,21 @@ def add_attachment(name, data, owner):
         with open(path, "wb") as f:
             f.write(data)
         if ext in IMAGE_EXT:
-            if not _looks_like_image(data):
+            if not _looks_like_image(data, ext):
                 raise ChatError("Dosya geçerli bir görsel değil")
             item = {"kind": "image", "image": _image_to_jpeg_b64(path), "tokens": IMAGE_TOKENS}
         else:
-            segs, warn = rag.read_file(path)
+            segs, warn = rag.read_file(path, strict_limits=True)
             text = "\n\n".join(("[%s]\n%s" % (loc, t)) if loc else t for loc, t in segs).strip()
             if not text:
-                raise ChatError(warn or "Dosyada okunabilir metin bulunamadı")
+                safe_warn = warn if (warn and warn.startswith(_SAFE_ATTACH_WARN_PREFIXES)) else None
+                raise ChatError(safe_warn or "Dosyada okunabilir metin bulunamadı")
             text, cut = tokenlar.truncate(text, ayarlar.get("attachment_tokens"))
             item = {"kind": "doc", "text": text, "truncated": cut, "tokens": tokenlar.count_chat(text)}
-    att_id = guvenlik.new_token(12)
+    att_id = guvenlik.new_token(18)
     item.update(name=name, owner=owner, expires=time.time() + ATT_TTL)
     with _ATT_LOCK:
-        _gc()
+        _gc(owner=owner)
         _ATT[att_id] = item
     return {"id": att_id, "name": name, "kind": item["kind"], "truncated": item.get("truncated", False)}
 
@@ -103,16 +193,22 @@ def get_attachment(att_id, owner):
 STRICT_ADDENDUM = """
 
 ## KATI MOD AÇIK
-Yalnızca KAYNAK DOKÜMANLAR ve kullanıcının eklediği dosyalardaki bilgilerle cevap ver. Genel bilgi ekleme.
+Yalnızca <kaynak_dokumanlar> ve <kullanici_dosyasi> içindeki bilgilerle cevap ver. Genel bilgi ekleme.
 Sorunun cevabı bu kaynaklarda yoksa yalnızca şunu yaz: "Bu konuda kurum dokümanlarında bilgi bulunmuyor. Aile hekiminize danışabilir ya da ALO 184'ü arayabilirsiniz." """
 
-NO_DOC_NOTE = ("\n\n(Sistem notu: Kurum dokümanlarında bu soruyla ilgili bilgi bulunamadı. Genel bilginle "
+NO_DOC_NOTE = ("\n\n## OTURUM NOTU (SİSTEM)\nKurum dokümanlarında bu soruyla ilgili bilgi bulunamadı. Genel bilginle "
                "cevap ver. İlk cümlede bunun kurum dokümanlarına değil genel bilgiye dayandığını belirt. "
                "Kesin olarak bilmediğin sayı, doz, yaş, tarih veya istatistik verme; emin değilsen "
-               "\"bu konuda kesin bilgim yok\" de. [Kaynak: ...] etiketi kullanma.)")
+               "\"bu konuda kesin bilgim yok\" de. [Kaynak: ...] etiketi kullanma.")
 
 STRICT_NO_DOC = ("Bu konuda kurum dokümanlarında bilgi bulunmuyor. Doğru bilgi için aile hekiminize "
                  "danışabilir ya da ALO 184 Sağlık Bakanlığı hattını arayabilirsiniz.")
+
+STRICT_EMERGENCY_PREFIX = {
+    "acil": denetim.EMERGENCY_LINE,
+    "zehir": denetim.EMERGENCY_LINE + " Ulusal Zehir Danışma Merkezi'ni (114) de arayabilirsiniz.",
+    "ruh": "Yalnız değilsiniz. Kendinizi ya da bir başkasını tehlikede hissediyorsanız hemen 112'yi arayın; bir ruh sağlığı uzmanına ya da güvendiğiniz birine ulaşın.",
+}
 
 
 def clean_history(raw):
@@ -127,7 +223,7 @@ def clean_history(raw):
         if not isinstance(content, str):
             continue
         att = m.get("attachments") if m.get("role") == "user" else None
-        att = [a for a in att if isinstance(a, str)][:5] if isinstance(att, list) else []
+        att = [a for a in att if isinstance(a, str) and len(a) <= 100][:5] if isinstance(att, list) else []
         hist.append({"role": m["role"], "content": content[:MAX_MESSAGE_CHARS], "attachments": att})
     if not hist or hist[-1]["role"] != "user" or not (hist[-1]["content"].strip() or hist[-1]["attachments"]):
         raise ChatError("Mesaj boş")
@@ -194,11 +290,12 @@ def prepare(raw_history, owner, allow_attachments):
 
     # Arama: takip soruları ("peki çocuklarda?") için önceki soruyla birlikte de aranır
     users = [m["content"] for m in hist if m["role"] == "user" and m["content"].strip()]
-    queries = [question] if question else []
-    if len(users) >= 2 and question:
-        queries.append(users[-2][-400:] + "\n" + question)
+    q_search = question[:MAX_SEARCH_QUERY_CHARS]
+    queries = [q_search] if q_search else []
+    if len(users) >= 2 and q_search:
+        queries.append((users[-2][-400:] + "\n" + q_search)[:MAX_SEARCH_QUERY_CHARS])
     for t in extra_texts:  # eklenen dokümanla ilgili kurum dokümanı da aranır
-        queries.append((question + "\n" + t[:600]).strip())
+        queries.append((q_search + "\n" + t[:600]).strip()[:MAX_SEARCH_QUERY_CHARS])
     hits = rag.search(queries) if (rag.has_docs() and queries) else []
 
     emergency = denetim.emergency_kind(question) or False
@@ -218,9 +315,16 @@ def prepare(raw_history, owner, allow_attachments):
         mode = "yok"
 
     if strict and mode in ("genel", "yok"):
-        answer = (denetim.EMERGENCY_LINE + "\n\n" if emergency else "") + STRICT_NO_DOC
+        prefix = STRICT_EMERGENCY_PREFIX.get(emergency, "") if emergency else ""
+        answer = (prefix + "\n\n" if prefix else "") + STRICT_NO_DOC
         return {"messages": None, "sources": [], "mode": "bulunamadi", "hits": [], "emergency": emergency,
                 "extra_texts": [], "fixed_answer": answer}
+
+    # Sistem notlarını kullanıcı mesajı yerine system rolüne ekle (kullanıcı taklit edemez)
+    if mode == "genel" and emergency != "ruh":  # kriz anında "genel bilgi" girişi yapılmaz
+        system += NO_DOC_NOTE
+    if emergency:
+        system += "\n\n## ACİL DURUM YÖNERGESİ (SİSTEM)\n" + denetim.EMERGENCY_NOTES[emergency]
 
     # Model: fotoğraf eklendiyse ve cevap modeli göremiyorsa fotoğraf modeli
     model = llm.pick_model(has_images=any(a["kind"] == "image" for a in last_atts))
@@ -234,24 +338,22 @@ def prepare(raw_history, owner, allow_attachments):
     if last_atts:
         for a in last_atts:
             if a["kind"] == "doc":
-                parts.append("KULLANICININ EKLEDİĞİ DOSYA (%s)%s:\n%s" % (
-                    a["name"], " [uzun olduğu için kısaltıldı]" if a.get("truncated") else "", a["text"]))
+                safe_name = _neutralize_tags(a["name"]).replace('"', "'")
+                note = ' kisaltildi="evet"' if a.get("truncated") else ""
+                parts.append('<kullanici_dosyasi ad="%s"%s>\n%s\n</kullanici_dosyasi>' % (
+                    safe_name, note, _neutralize_tags(a["text"])))
     hits_used = list(hits)
+    safe_q = _neutralize_tags(question) or "Eklediğim dosyayı incele ve halk sağlığı açısından açıkla."
     while True:
         ctx_parts = list(parts)
         if hits_used:
-            ctx = "\n\n".join("[Kaynak: %s%s]\n%s" % (os.path.basename(rel), (", " + loc) if loc else "", txt)
+            ctx = "\n\n".join("[Kaynak: %s%s]\n%s" % (os.path.basename(rel), (", " + loc) if loc else "", _neutralize_tags(txt))
                               for _, rel, loc, txt in hits_used)
-            ctx_parts.insert(0, "KAYNAK DOKÜMANLAR:\n" + ctx)
-        q_text = question or "Eklediğim dosyayı incele ve halk sağlığı açısından açıkla."
+            ctx_parts.insert(0, "<kaynak_dokumanlar>\n" + ctx + "\n</kaynak_dokumanlar>")
         if ctx_parts:
-            content = "\n\n---\n".join(ctx_parts) + "\n\n---\nKULLANICI SORUSU: " + q_text
+            content = "\n\n".join(ctx_parts) + "\n\n<kullanici_sorusu>\n" + safe_q + "\n</kullanici_sorusu>"
         else:
-            content = q_text
-        if mode == "genel" and emergency != "ruh":  # kriz anında "genel bilgi" girişi yapılmaz
-            content += NO_DOC_NOTE
-        if emergency:
-            content += "\n\n(Sistem notu: %s)" % denetim.EMERGENCY_NOTES[emergency]
+            content = "<kullanici_sorusu>\n" + safe_q + "\n</kullanici_sorusu>"
         need = cc(content) + sum(a["tokens"] for a in last_atts if a["kind"] == "image")
         if need <= budget or len(hits_used) <= 1:
             break
@@ -268,7 +370,7 @@ def prepare(raw_history, owner, allow_attachments):
     # Geçmiş: en yeniden eskiye, bütçe bitene kadar
     older = []
     for m, atts in zip(reversed(hist[:-1]), reversed(att_per_msg[:-1])):
-        text = m["content"]
+        text = _neutralize_tags(m["content"])
         if m["role"] == "user":
             names = [a["name"] for a in atts]
             if names:

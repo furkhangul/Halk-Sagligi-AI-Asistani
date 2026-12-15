@@ -76,12 +76,17 @@ function citeRef(label) {
   return `<sup class="fn"><a href="#ref-${CITE.id}-${n + 1}" aria-label="Kaynak ${n + 1}: ${esc(CITE.list[n].name)}">${n + 1}</a></sup>`;
 }
 function inline(s) {
-  return esc(s)
+  const cites = [];
+  let out = esc(s).replace(/\u0000/g, '').replace(/\s*\[Kaynak:\s*([^\]]+)\]/g, (_, l) => {
+    cites.push(citeRef(l.trim()));
+    return `\u0000CITE${cites.length - 1}\u0000`;
+  });
+  return out
     .replace(/`([^`]+)`/g, '<code>$1</code>')
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
     .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, '$1<em>$2</em>')
-    .replace(/\s*\[Kaynak:\s*([^\]]+)\]/g, (_, l) => citeRef(l.trim()))
-    .replace(/^Genel bilgi olarak:/i, '<span class="general-sep">Genel bilgi olarak:</span>');
+    .replace(/^Genel bilgi olarak:/i, '<span class="general-sep">Genel bilgi olarak:</span>')
+    .replace(/\u0000CITE(\d+)\u0000/g, (_, idx) => cites[+idx] || '');
 }
 const EMERGENCY_RE = /^bu bir acil durum olabilir/i;
 // Acil durum bandı: türü sunucu belirler (acil | zehir | ruh)
@@ -280,7 +285,9 @@ async function generate(c) {
       const { value, done } = await reader.read(); if (done) break;
       buf += dec.decode(value, { stream: true }); const lines = buf.split('\n'); buf = lines.pop();
       for (const l of lines) {
-        if (!l) continue; const p = JSON.parse(l);
+        if (!l) continue;
+        let p;
+        try { p = JSON.parse(l); } catch { continue; }
         if (p.sources && !p.done) {
           m.sources = p.sources; m.mode = p.mode; m.emergency = p.emergency || false;
           phase(p.sources.length ? `${p.sources.length} kaynakta bilgi bulundu, cevap yazılıyor`
@@ -422,7 +429,7 @@ async function loadDocs() {
     const d = await api('/api/docs');
     $('docCount').textContent = d.docs.length;
     $('docList').innerHTML = d.docs.length ? d.docs.map(x => `<li><span class="type">${esc(TYPE_NAMES[x.type] || x.type)}</span>
-      <span class="name">${esc(x.name)}</span><span class="meta">${[x.pages ? x.pages + ' sayfa' : '', x.added ? new Date(x.added * 1000).toLocaleDateString('tr-TR') : ''].filter(Boolean).join(' · ')}</span></li>`).join('')
+      <span class="name">${esc(x.name)}</span><span class="meta">${[Number.isFinite(+x.pages) && +x.pages > 0 ? Number(x.pages) + ' sayfa' : '', x.added ? new Date(x.added * 1000).toLocaleDateString('tr-TR') : ''].filter(Boolean).join(' · ')}</span></li>`).join('')
       : '<li><span class="name">Henüz doküman eklenmedi. Asistan şimdilik genel bilgisiyle cevap veriyor.</span></li>';
   } catch { $('docList').innerHTML = '<li><span class="name">Liste yüklenemedi.</span></li>'; }
 }
@@ -527,6 +534,16 @@ async function loadMe() {
   try { me = await api('/api/me'); } catch { me = { user: null, features: { guest: true }, attach_types: [] }; }
 }
 function renderAll() { renderAccount(); renderHistory(); renderThread(); setBusy(false); }
+const LOGIN_ERRORS = {
+  dogrulanamadi: 'Google girişi doğrulanamadı. Lütfen tekrar deneyin.',
+  baglanti: 'Google ile iletişim kurulamadı. Lütfen tekrar deneyin.',
+  eposta: 'Google hesabının e-postası doğrulanmamış.',
+  yetkisiz: 'Bu hesapla buradan giriş yapılamaz.',
+  devre_disi: 'Bu hesap yönetici tarafından devre dışı bırakıldı.',
+  hesap_uyusmuyor: 'Bu e-posta başka bir Google hesabıyla eşleşmiş.',
+  sinir: 'Çok fazla giriş denemesi. Lütfen biraz sonra tekrar deneyin.',
+  hata: 'Giriş yapılamadı. Lütfen tekrar deneyin.',
+};
 (async function init() {
   applyTheme(); setBusy(false);
   if (/Mac|iPhone|iPad/.test(navigator.platform)) document.querySelector('#newChat kbd').textContent = '⌘K';
@@ -535,7 +552,7 @@ function renderAll() { renderAccount(); renderHistory(); renderThread(); setBusy
   const g = params.get('giris');
   if (g) history.replaceState(null, '', '/');
   if (g === 'tamam') toast('Giriş yapıldı');
-  else if (g === 'hata') openLogin('', { step: 'choose', error: params.get('mesaj') || 'Giriş yapılamadı.' });
+  else if (g === 'hata') openLogin('', { step: 'choose', error: LOGIN_ERRORS[params.get('kod')] || LOGIN_ERRORS.hata });
   else if (!me.user && (!me.features.guest || !sessionStorage.getItem('hs.login.shown'))) {
     // ChatGPT'deki gibi: misafire oturum başına bir kez giriş önerisi
     sessionStorage.setItem('hs.login.shown', '1'); openLogin();

@@ -2,6 +2,7 @@
 
 Her iş parçacığı kendi bağlantısını kullanır; WAL kipi eşzamanlı okuma/yazmayı güvenli kılar.
 """
+from contextlib import contextmanager
 import json
 import os
 import sqlite3
@@ -13,6 +14,22 @@ from . import ayarlar
 _local = threading.local()
 _init_lock = threading.Lock()
 _db_file = ayarlar.DB_FILE
+
+
+def _chmod_quiet(path, mode):
+    try:
+        if os.path.exists(path):
+            os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def _secure_db_files(db_path):
+    parent = os.path.dirname(os.path.abspath(db_path))
+    if parent == os.path.abspath(ayarlar.DATA_DIR):
+        _chmod_quiet(parent, 0o700)
+    for suffix in ("", "-wal", "-shm"):
+        _chmod_quiet(db_path + suffix, 0o600)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -70,8 +87,22 @@ def conn():
         c.row_factory = sqlite3.Row
         c.execute("PRAGMA journal_mode=WAL")
         c.execute("PRAGMA foreign_keys=ON")
+        _secure_db_files(_db_file)
         _local.conn, _local.file = c, _db_file
     return c
+
+
+@contextmanager
+def transaction():
+    """Atomik IMMEDIATE işlem: eşzamanlı yazma yarışlarını (ör. OTP deneme sayacı) önler."""
+    c = conn()
+    c.execute("BEGIN IMMEDIATE")
+    try:
+        yield c
+        c.commit()
+    except BaseException:
+        c.rollback()
+        raise
 
 
 def q(sql, args=()):
@@ -93,6 +124,7 @@ def init():
     with _init_lock:
         c = conn()
         c.executescript(SCHEMA)
+        _secure_db_files(_db_file)
         if not q1("SELECT 1 FROM users WHERE role='admin'"):
             # İlk kurulum: admin / admin. İlk girişte şifre değiştirmek zorunludur.
             ex("INSERT INTO users(email, name, pw_hash, role, must_change, created) VALUES (?,?,?,?,?,?)",

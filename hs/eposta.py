@@ -9,7 +9,7 @@ import threading
 from email.message import EmailMessage
 from email.utils import formataddr, make_msgid
 
-from . import ayarlar
+from . import ayarlar, guvenlik
 
 
 def configured():
@@ -17,24 +17,39 @@ def configured():
 
 
 def _send_now(to, subject, text, html_body=None):
-    host, port = ayarlar.get("smtp_host"), int(ayarlar.get("smtp_port"))
-    user, password = ayarlar.get("smtp_user"), ayarlar.get("smtp_password")
+    if not guvenlik.valid_email(to):
+        raise ValueError("Geçersiz alıcı e-posta adresi")
+    if guvenlik.has_ctrl(subject):
+        raise ValueError("Geçersiz e-posta konusu")
+    host = ayarlar.get("smtp_host")
+    port = int(ayarlar.get("smtp_port"))
+    user = (ayarlar.get("smtp_user") or "").strip()
+    password = ayarlar.get("smtp_password") or ""
+    from_name = guvenlik.strip_ctrl(ayarlar.get("smtp_from_name") or "Halk Sağlığı Asistanı")[:100]
+    if guvenlik.has_ctrl(user) or not guvenlik.valid_email(user):
+        raise ValueError("Geçersiz gönderici e-posta adresi")
+    host = guvenlik.ensure_safe_smtp_target(host, port)
+
     msg = EmailMessage()
     msg["Subject"] = subject
-    msg["From"] = formataddr((ayarlar.get("smtp_from_name"), user))
+    msg["From"] = formataddr((from_name, user))
     msg["To"] = to
     msg["Message-ID"] = make_msgid(domain=user.split("@")[-1] if "@" in user else None)
     msg.set_content(text)
     if html_body:
         msg.add_alternative(html_body, subtype="html")
     ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     if port == 465:
         with smtplib.SMTP_SSL(host, port, context=ctx, timeout=20) as s:
+            s.ehlo()
             s.login(user, password)
             s.send_message(msg)
     else:
         with smtplib.SMTP(host, port, timeout=20) as s:
+            s.ehlo()
             s.starttls(context=ctx)
+            s.ehlo()
             s.login(user, password)
             s.send_message(msg)
 
@@ -51,7 +66,7 @@ def send(to, subject, text, html_body=None, background=True):
         try:
             _send_now(to, subject, text, html_body)
         except Exception as e:
-            print("  ! E-posta gönderilemedi (%s): %s" % (to, e))
+            print("  ! E-posta gönderilemedi (%s): %s" % (to, type(e).__name__))
     threading.Thread(target=run, daemon=True).start()
 
 

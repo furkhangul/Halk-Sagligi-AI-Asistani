@@ -25,9 +25,11 @@ echo "3/5 Python kütüphaneleri kuruluyor (PDF, Word, Excel, PowerPoint okuma; 
 .venv/bin/pip install -q -r requirements.txt
 
 echo "4/5 Tokenizer indiriliyor (parçaları token ile ölçmek için, ~17 MB)"
-mkdir -p veri/tokenizer
+mkdir -p veri/tokenizer dokumanlar
+chmod 700 veri dokumanlar
 if [ ! -s veri/tokenizer/bge-m3.json ]; then
-  curl -fsSL -o veri/tokenizer/bge-m3.json.tmp https://huggingface.co/BAAI/bge-m3/resolve/main/tokenizer.json \
+  curl -fsSL --proto '=https' --tlsv1.2 -o veri/tokenizer/bge-m3.json.tmp https://huggingface.co/BAAI/bge-m3/resolve/main/tokenizer.json \
+    && /usr/bin/python3 -c 'import json; json.load(open("veri/tokenizer/bge-m3.json.tmp", encoding="utf-8"))' \
     && mv veri/tokenizer/bge-m3.json.tmp veri/tokenizer/bge-m3.json \
     || { rm -f veri/tokenizer/bge-m3.json.tmp; echo "  ! Tokenizer indirilemedi; tahmini token sayımı kullanılacak."; }
 fi
