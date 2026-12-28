@@ -195,6 +195,7 @@ Ardından panelde **Ayarlar › Erişim › Sitenin genel adresi**'ni `https://s
 - **Yol aşımı koruması:** doküman yükleme, indirme ve silme yalnızca `dokumanlar/` içinde çalışır. Eklenen görsellerin gerçekten görsel olduğu dosya imzasıyla doğrulanır.
 - **Gizlilik:** kullanıcılar doküman içeriğine erişemez; soruların metni sunucuda saklanmaz, yalnızca anonim istatistik tutulur.
 - `veri/` (veritabanı, şifre özetleri, SMTP şifresi, indeks) ve `dokumanlar/` (kurum belgeleri) `.gitignore` ile repodan hariç tutulur.
+- **İnceleme:** kod tabanı, [claude-code-security-review](https://github.com/anthropics/claude-code-security-review) yöntemiyle taranmış ve canlı saldırı denemeleriyle sınanmıştır; sonuçlar [GUVENLIK_INCELEMESI.md](GUVENLIK_INCELEMESI.md) dosyasındadır.
 
 ## Proje yapısı
 

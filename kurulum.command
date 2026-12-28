@@ -34,6 +34,12 @@ if [ ! -s veri/tokenizer/bge-m3.json ]; then
     || { rm -f veri/tokenizer/bge-m3.json.tmp; echo "  ! Tokenizer indirilemedi; tahmini token sayımı kullanılacak."; }
 fi
 
+echo "    Taranmış PDF'ler için OCR aracı derleniyor (macOS Vision)"
+SDK=$(ls -d /Library/Developer/CommandLineTools/SDKs/MacOSX26*.sdk 2>/dev/null | tail -1)
+{ swiftc -O araclar/pdf_ocr.swift -o veri/pdf_ocr 2>/dev/null \
+  || { [ -n "$SDK" ] && swiftc -O -sdk "$SDK" araclar/pdf_ocr.swift -o veri/pdf_ocr 2>/dev/null; }; } \
+  || echo "  ! OCR aracı derlenemedi (Xcode komut satırı araçları gerekli); taranmış PDF'ler okunamayabilir."
+
 echo "5/5 Terminal için '$NAME' modeli oluşturuluyor (web arayüzü bunu kullanmaz)"
 {
   echo "FROM $BASE"

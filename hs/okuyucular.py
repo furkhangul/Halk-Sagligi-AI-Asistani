@@ -5,6 +5,7 @@ kullanılır: "s. 12" (PDF sayfası), "slayt 4", "sayfa: Aşı Takvimi" (Excel),
 """
 import csv
 import io
+import json
 import os
 import re
 import subprocess
@@ -121,9 +122,14 @@ def read_txt(path, strict_limits=False):
 BULLET = re.compile(r"^([•▪●◦○■□➢►\-–*]|\d{1,2}[.)]|[a-zçğıöşü][.)])\s")
 
 
+TR_KODLAMA = str.maketrans("ýðþÝÐÞ", "ığşİĞŞ")
+
+
 def clean_pdf_page(text):
     """pypdf'in satır satır çıktısını paragraflara birleştirir."""
     text = text.replace("­", "")  # yumuşak tire
+    # Eski Türkçe yazı tiplerinde (Windows-1254 → 1252 karışıklığı) ı/ğ/ş, ý/ð/þ olarak çıkar: "Saðlýk"
+    text = text.translate(TR_KODLAMA)
     # satır sonunda bölünmüş kelimeler ("yıkan-\nmalıdır"); "COVID-\n19" gibi olanlara dokunma
     text = re.sub(r"([a-zçğıöşüâîû])-[ \t]*\n[ \t]*([a-zçğıöşüâîû])", r"\1\2", text)
     out, cur = [], ""
@@ -143,25 +149,56 @@ def clean_pdf_page(text):
     return "\n".join(out)
 
 
+OCR_BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "veri", "pdf_ocr")
+
+
+def _ocr_pdf(path, max_pages):
+    """Taranmış PDF'yi macOS Vision ile okur (araclar/pdf_ocr.swift). Araç derlenmemişse None."""
+    if not os.access(OCR_BIN, os.X_OK):
+        return None
+    try:
+        out = subprocess.run([OCR_BIN, os.path.abspath(path)], capture_output=True, timeout=1800, check=True,
+                             env={"PATH": "/usr/bin:/bin"}).stdout
+        sayfalar = json.loads(out.decode("utf-8"))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    sayfalar = sayfalar[:max_pages]
+    return [p.get("metin", "") for p in sayfalar], sum(1 for p in sayfalar if p.get("yontem") == "ocr")
+
+
 def read_pdf(path, strict_limits=False):
     from pypdf import PdfReader
     lim = _limits(strict_limits)
-    reader = PdfReader(path)
-    if reader.is_encrypted:
-        try:
-            reader.decrypt("")
-        except Exception:
-            return [], "Şifreli PDF açılamadı"
-    total_pages = len(reader.pages)
-    limit_pages = min(total_pages, lim["max_pages"])
-    pages = []
-    char_count = 0
-    for i in range(limit_pages):
-        txt = reader.pages[i].extract_text() or ""
-        char_count += len(txt)
-        pages.append(txt)
-        if char_count >= lim["max_chars"]:
-            break
+    pages, total_pages, hata = [], 0, None
+    try:
+        reader = PdfReader(path)
+        if reader.is_encrypted:
+            try:
+                reader.decrypt("")
+            except Exception:
+                return [], "Şifreli PDF açılamadı"
+        total_pages = len(reader.pages)
+        limit_pages = min(total_pages, lim["max_pages"])
+        char_count = 0
+        for i in range(limit_pages):
+            txt = reader.pages[i].extract_text() or ""
+            char_count += len(txt)
+            pages.append(txt)
+            if char_count >= lim["max_chars"]:
+                break
+    except Exception as e:  # pypdf'in açamadığı PDF'ler PDFKit/OCR yoluyla denenir
+        hata = str(e)[:120] or type(e).__name__
+    ocr_sayfa = 0
+    bos = sum(1 for t in pages if len(t.strip()) < 20)
+    # Admin dokümanlarında taranmış sayfalar OCR'lanır; kullanıcı yüklemelerinde (strict) ağır işlem yapılmaz
+    if not strict_limits and (hata or not pages or bos / len(pages) > 0.3):
+        sonuc = _ocr_pdf(path, lim["max_pages"])
+        if sonuc and sum(len(t.strip()) for t in sonuc[0]) > sum(len(t.strip()) for t in pages):
+            pages, ocr_sayfa = sonuc
+            total_pages = max(total_pages, len(pages))
+            hata = None
+    if hata:
+        raise ValueError(hata)
     n = len(pages)
     # Her sayfada tekrar eden üst/alt bilgileri (kurum adı, sayfa no vb.) at
     edge = Counter()
@@ -185,6 +222,8 @@ def read_pdf(path, strict_limits=False):
         warn = "%d/%d sayfada metin yok (taranmış sayfa olabilir)" % (empty, n)
     elif total_pages > n:
         warn = "Belge çok uzun: ilk %d/%d sayfa okundu" % (n, total_pages)
+    if ocr_sayfa and not warn:
+        warn = "%d sayfa OCR ile okundu (taranmış belge): sayı ve dozları asıl belgeden kontrol edin" % ocr_sayfa
     return segs, warn
 
 
