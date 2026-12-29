@@ -165,12 +165,17 @@ const SUGGEST = [
   ['Bulaşıcı hastalıklar', 'Kuduz riskli temasta ne yapılmalı?'],
   ['Beslenme', 'Sağlıklı bir yetişkin günde ne kadar tuz tüketmeli?'],
 ];
+let docTotal = null;   // yüklü doküman sayısı (loadDocs doldurur)
+function greeting(d = new Date()) {
+  const h = d.getHours();
+  return h >= 5 && h < 12 ? 'Günaydın' : h >= 12 && h < 18 ? 'İyi günler' : h >= 18 && h < 23 ? 'İyi akşamlar' : 'İyi geceler';
+}
 function welcomeHTML() {
   const name = me.user && me.user.name && me.user.role !== 'admin' ? ', ' + esc(me.user.name.split(' ')[0]) : '';
   return `<section class="welcome" aria-labelledby="welcomeTitle">
     <img src="/static/logo.svg?v=3" alt="">
-    <h2 id="welcomeTitle">Merhaba${name}. Size nasıl yardımcı olabilirim?</h2>
-    <p>Sorularınızı kurum dokümanlarına dayanarak, kaynağını göstererek cevaplarım. Cevaplar otomatik olarak kaynaklarla karşılaştırılır.</p>
+    <h2 id="welcomeTitle">${greeting()}${name}. Sağlıkla ilgili ne öğrenmek istersiniz?</h2>
+    <p>${docTotal === 0 ? 'Henüz kurum dokümanı eklenmedi; şimdilik genel bilgiye dayanarak cevaplıyorum. Önemli kararlar için hekiminize danışın.' : 'Sorularınızı kurum dokümanlarına dayanarak cevaplarım. Cevaplar otomatik olarak kaynaklarla karşılaştırılır.'}</p>
     <ul class="suggest">${SUGGEST.map(([cat, q]) => `<li><button type="button" data-q="${esc(q)}"><small>${cat}</small>${esc(q)}</button></li>`).join('')}</ul>
     ${me.features.strict ? '<p class="hint note">Bu sistemde yalnızca kurum dokümanlarındaki bilgilerle cevap verilir.</p>' : ''}
   </section>`;
@@ -428,6 +433,8 @@ async function loadDocs() {
   try {
     const d = await api('/api/docs');
     $('docCount').textContent = d.docs.length;
+    const eskiToplam = docTotal; docTotal = d.docs.length;
+    if (eskiToplam !== docTotal && document.querySelector('.welcome')) $('thread').innerHTML = welcomeHTML();
     $('docList').innerHTML = d.docs.length ? d.docs.map(x => `<li><span class="type">${esc(TYPE_NAMES[x.type] || x.type)}</span>
       <span class="name">${esc(x.name)}</span><span class="meta">${[Number.isFinite(+x.pages) && +x.pages > 0 ? Number(x.pages) + ' sayfa' : '', x.added ? new Date(x.added * 1000).toLocaleDateString('tr-TR') : ''].filter(Boolean).join(' · ')}</span></li>`).join('')
       : '<li><span class="name">Henüz doküman eklenmedi. Asistan şimdilik genel bilgisiyle cevap veriyor.</span></li>';
