@@ -49,10 +49,45 @@ const store = {
 let me = { user: null, features: {}, attach_types: [] };
 let chats = [], currentId = null, busy = false, controller = null, timer = null;
 let pending = []; // eklenecek dosyalar: {key, id?, name, kind, loading}
+const isAdminUser = () => Boolean(me.user && me.user.role === 'admin' && !me.user.must_change);
+const isAnyAdmin = () => Boolean(me.user && me.user.role === 'admin');
 const chatKey = () => 'hs.chats.' + (me.user ? me.user.email : 'misafir');
-const save = () => store.set(chatKey(), chats.slice(0, 100));
+// Bellekteki sohbetlerin sahibi. Kimlik değişip liste yenilenmeden yapılan kayıt başka hesaba yazamaz.
+let chatsOwner = null, storeBlocked = false, unreadable = [], sessionEpoch = 0;
+const fromStore = new WeakSet(); // daha önce kaydedilmiş iletiler: silinmez, değiştirilmez
+// İzin listesi: yalnızca sunucunun herkese açık işaretlediği yanıt diske yazılır. Yönetici yanıtı,
+// işaretsiz veya yarım kalan yanıt içeriksiz bir yer tutucuya dönüşür.
+const storable = (m) => m.role === 'user' || fromStore.has(m) || m.audience === 'public-v1' ? m
+  : { role: 'assistant', audience: 'withheld', content: '' };
+const save = () => {
+  if (isAnyAdmin() || storeBlocked || chatsOwner !== chatKey()) return;
+  store.set(chatKey(), [...chats.slice(0, 100).map(c => ({ ...c, messages: c.messages.map(storable) })), ...unreadable]);
+};
+const validChat = (c) => Boolean(c && typeof c === 'object' && typeof c.id === 'string' && Array.isArray(c.messages) &&
+  c.messages.every(m => m && typeof m === 'object' && (m.content === undefined || typeof m.content === 'string')) &&
+  (c.title === undefined || typeof c.title === 'string'));
 const current = () => chats.find(c => c.id === currentId);
-const loadChats = () => { chats = store.get(chatKey(), []); currentId = null; };
+const loadChats = () => {
+  // Mevcut localStorage kayıtlarını otomatik silme/değiştirme; yönetici oturumu yalnız bellekte kalır.
+  if (busy) stop();
+  sessionEpoch++; // uçuştaki yanıt artık bu oturuma ait değildir
+  chatsOwner = chatKey(); storeBlocked = false; unreadable = []; chats = []; currentId = null;
+  if (!isAnyAdmin()) {
+    let raw = null;
+    try { const v = localStorage.getItem(chatKey()); raw = v ? JSON.parse(v) : []; } catch { /* okunamadı */ }
+    if (Array.isArray(raw)) {
+      chats = raw.filter(validChat); unreadable = raw.filter(c => !validChat(c));
+      for (const c of chats) for (const m of c.messages) fromStore.add(m);
+    } else {
+      // Okunamayan kaydın üzerine yazma; bu oturumda sohbetler yalnız bellekte kalır.
+      storeBlocked = true;
+      toast('Eski sohbet kaydı okunamadı. Kayıt korunuyor; yeni sohbetler saklanmayacak.', true);
+    }
+  }
+  setFilters({});
+};
+const HIDDEN_LEGACY_MSG = 'Bu yanıt gizlilik nedeniyle gösterilmiyor.';
+const canRenderAssistant = (m) => !m || m.role !== 'assistant' || isAdminUser() || m.audience === 'public-v1';
 
 /* ---------- Tema: yalnızca açık / koyu ---------- */
 const darkMQ = matchMedia('(prefers-color-scheme: dark)');
@@ -71,16 +106,19 @@ darkMQ.addEventListener('change', () => { if (!prefs.theme || prefs.theme === 'a
 // [Kaynak: ...] etiketleri, alttaki numaralı kaynak listesine bağlanan dipnotlara dönüşür
 let CITE = { list: [], id: 'x' };
 function citeRef(label) {
-  const n = CITE.list.findIndex(s => label.startsWith(esc(s.name)) || label.includes(esc(s.name)));
-  if (n < 0) return `<span class="cite"><span class="sr-only">Kaynak: </span>${label}</span>`;
+  const n = CITE.list.findIndex(s => label === esc(s.name));
+  if (n < 0) return '';
   return `<sup class="fn"><a href="#ref-${CITE.id}-${n + 1}" aria-label="Kaynak ${n + 1}: ${esc(CITE.list[n].name)}">${n + 1}</a></sup>`;
 }
+const ANY_CITE_RE = /\s*\[\s*kaynak(?:\s*[^\]:\[]{0,20})?:\s*([^\]]*)\]/gi;
+const STRICT_CITE_RE = /^\s*\[Kaynak:\s*([^\]\r\n]*)\]$/i;
+const UNCLOSED_CITE_RE = /\s*\[\s*kaynak(?:\s*[^\]:\[]{0,20})?:[^\]]*$/i;
 function inline(s) {
   const cites = [];
-  let out = esc(s).replace(/\u0000/g, '').replace(/\s*\[Kaynak:\s*([^\]]+)\]/g, (_, l) => {
-    cites.push(citeRef(l.trim()));
+  let out = esc(s).replace(/\u0000/g, '').replace(ANY_CITE_RE, (full, l) => {
+    cites.push(STRICT_CITE_RE.test(full) ? citeRef(l.trim()) : '');
     return `\u0000CITE${cites.length - 1}\u0000`;
-  });
+  }).replace(UNCLOSED_CITE_RE, '');
   return out
     .replace(/`([^`]+)`/g, '<code>$1</code>')
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
@@ -133,8 +171,8 @@ const withCaret = (html) => html.replace(/(<\/(?:p|li|h4|td)>)((?:<\/(?:ul|ol|tr
 /* ---------- Kenar menüsü: geçmiş ---------- */
 function renderHistory() {
   const term = $('search').value.trim().toLocaleLowerCase('tr');
-  const list = chats.filter(c => !term || c.title.toLocaleLowerCase('tr').includes(term) ||
-    c.messages.some(m => (m.content || '').toLocaleLowerCase('tr').includes(term)));
+  const list = chats.filter(c => !term || (c.title || '').toLocaleLowerCase('tr').includes(term) ||
+    c.messages.some(m => canRenderAssistant(m) && (m.content || '').toLocaleLowerCase('tr').includes(term)));
   if (!list.length) { $('history').innerHTML = `<p class="empty">${term ? 'Eşleşen sohbet yok' : 'Sohbetleriniz burada görünecek'}</p>`; return; }
   const today = new Date().setHours(0, 0, 0, 0), week = today - 6 * 864e5;
   const groups = [['Bugün', c => c.updated >= today], ['Son 7 gün', c => c.updated < today && c.updated >= week], ['Daha eski', c => c.updated < week]];
@@ -150,11 +188,14 @@ $('history').addEventListener('click', (e) => {
   if (del) {
     const id = del.dataset.del; chats = chats.filter(c => c.id !== id); save();
     if (id === currentId) newChat(); else renderHistory();
-    toast('Sohbet silindi'); $('search').focus(); return;
+    toast(storeBlocked ? 'Kayıt okunamadığı için yalnızca bu görünümden silindi' : 'Sohbet silindi', storeBlocked); $('search').focus(); return;
   }
   const it = e.target.closest('[data-id]'); if (!it) return;
   if (busy) stop();
-  currentId = it.dataset.id; renderThread(); renderHistory(); closeSide(); $('q').focus();
+  currentId = it.dataset.id;
+  const last = current().messages.filter(m => m.role === 'user').pop();
+  setFilters(last?.filters || {});
+  renderThread(); renderHistory(); closeSide(); $('q').focus();
 });
 $('search').addEventListener('input', renderHistory);
 
@@ -172,45 +213,59 @@ function greeting(d = new Date()) {
 }
 function welcomeHTML() {
   const name = me.user && me.user.name && me.user.role !== 'admin' ? ', ' + esc(me.user.name.split(' ')[0]) : '';
+  const info = docTotal === null ? 'Kurum kaynaklarının durumu henüz doğrulanamadı.'
+    : !isAdminUser() ? 'Kurum belgelerinin içeriği gizlidir; sorunuz belgelerde aranmaz. Onaylı kaynakların adlarını “Kaynak seç” bölümünde görebilirsiniz.'
+    : docTotal ? 'Sorularınız için kurum belgelerini tararım. Dilerseniz aramayı kaynak seçerek daraltabilirsiniz.'
+    : me.features.strict ? 'Aranabilir kurum belgesi yok. Belgeler hazır olana kadar kurum kaynaklı yanıt veremem.'
+    : 'Henüz aranabilir kurum belgesi yok. Şimdilik genel bilgiye dayanarak cevap veriyorum.';
   return `<section class="welcome" aria-labelledby="welcomeTitle">
     <img src="/static/logo.svg?v=3" alt="">
     <h2 id="welcomeTitle">${greeting()}${name}. Sağlıkla ilgili ne öğrenmek istersiniz?</h2>
-    <p>${docTotal === 0 ? 'Henüz kurum dokümanı eklenmedi; şimdilik genel bilgiye dayanarak cevaplıyorum. Önemli kararlar için hekiminize danışın.' : 'Sorularınızı kurum dokümanlarına dayanarak cevaplarım. Cevaplar otomatik olarak kaynaklarla karşılaştırılır.'}</p>
+    <p>${info}</p>
     <ul class="suggest">${SUGGEST.map(([cat, q]) => `<li><button type="button" data-q="${esc(q)}"><small>${cat}</small>${esc(q)}</button></li>`).join('')}</ul>
     ${me.features.strict ? '<p class="hint note">Bu sistemde yalnızca kurum dokümanlarındaki bilgilerle cevap verilir.</p>' : ''}
   </section>`;
 }
 function userHTML(m) {
   const files = (m.files || []).length ? `<ul class="msg-files">${m.files.map(f => `<li class="att">${I(f.kind === 'image' ? 'image' : 'file', 'icon-sm')}<span>${esc(f.name)}</span></li>`).join('')}</ul>` : '';
-  return `<div class="msg msg-user"><h3 class="sr-only">Siz</h3>${files}${m.content ? `<div class="bubble">${esc(m.content)}</div>` : ''}</div>`;
+  const scope = m.filters ? `<div class="scope-note">${esc(filterText(m.filters))}</div>` : '';
+  return `<div class="msg msg-user"><h3 class="sr-only">Siz</h3>${scope}${files}${m.content ? `<div class="bubble">${esc(m.content)}</div>` : ''}</div>`;
 }
 const VERIFY = {
-  ok: ['badge-ok', 'shield', 'Kaynaklarla doğrulandı', 'Kaynak etiketleri, sayılar ve iddialar kurum dokümanlarıyla otomatik karşılaştırıldı.'],
+  ok: ['badge-ok', 'shield', 'Otomatik kontrolde sorun bulunmadı', 'Yanıttaki atıflar ve sayılar otomatik kontrol edildi.'],
   warn: ['badge-warn', 'warn', 'Dikkat: doğrulanamayan ifade var', 'Aşağıdaki ifadeleri resmi kaynaktan ya da hekiminizden teyit edin.'],
   unknown: ['badge-muted', 'info', 'Otomatik doğrulama tamamlanamadı', 'Bilgiyi resmi kaynaktan teyit edin.'],
   general: ['badge-warn', 'info', 'Genel bilgi · kurum dokümanlarına dayanmıyor', 'Bu cevap kurum dokümanlarıyla doğrulanamadı. Önemli kararlar için hekiminize danışın.'],
   image: ['badge-info', 'image', 'Fotoğraf yorumu · otomatik doğrulanamaz', 'Fotoğraftan tanı konulamaz. Hekiminize danışın.'],
   fixed: ['badge-muted', 'info', 'Kurum dokümanlarında bulunamadı', ''],
+  filtered: ['badge-muted', 'info', 'Seçili kaynaklarda bulunamadı', 'Filtreleri değiştirerek yeniden deneyebilirsiniz.'],
+  restricted: ['badge-info', 'shield', 'Belge içeriği gizli · yalnız onaylı kaynak adları', 'Sorunuz belgelerde aranmadı; yapay zekâ yanıtı üretilmedi.'],
 };
 function checksHTML(m) {
   if (m.verifying) return `<div class="checks"><span class="badge badge-muted">${I('spinner', 'icon-sm', 'spin')}Kaynaklarla doğrulanıyor…</span></div>`;
-  const v = m.verify; if (!v || !VERIFY[v.status]) return '';
+  if (!canRenderAssistant(m)) return `<div class="checks"><span class="badge badge-muted">${I('info', 'icon-sm')}Eski yanıt gizlendi</span></div>`;
+  const v = !m.citationsChecked && m.mode === 'dokuman' ? {status: 'unknown'} : m.verify;
+  if (!v || !VERIFY[v.status]) return '';
   const [cls, ic, label, tip] = VERIFY[v.status];
-  const issues = (v.issues || []).length ? `<ul class="issues" aria-label="Doğrulanamayan ifadeler">${v.issues.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : '';
+  const visibleIssues = isAdminUser() ? (v.issues || []) : [];
+  const issues = visibleIssues.length ? `<ul class="issues" aria-label="Doğrulanamayan ifadeler">${visibleIssues.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : '';
   return `<div class="checks"><span class="badge ${cls}" title="${esc(tip)}">${I(ic, 'icon-sm')}${label}</span>${tip && v.status !== 'ok' ? `<span class="hint">${esc(tip)}</span>` : ''}</div>${issues}`;
 }
 function sourcesHTML(m, id) {
-  const s = m.sources || []; if (!s.length) return '';
-  return `<ol class="sources" aria-label="Kullanılan kaynaklar">${s.map((x, k) => `<li class="src" id="ref-${id}-${k + 1}"><b class="n" aria-hidden="true">${k + 1}</b><span>${esc(x.name)}</span>${x.where ? `<em>${esc(x.where)}</em>` : ''}</li>`).join('')}</ol>`;
+  if (!canRenderAssistant(m)) return '';
+  const s = m.citationsChecked ? m.sources : []; if (!s.length) return '';
+  return `<ol class="sources" aria-label="Yanıttaki atıflar">${s.map((x, k) => `<li class="src" id="ref-${id}-${k + 1}"><b class="n" aria-hidden="true">${k + 1}</b><span>${esc(x.name)}</span></li>`).join('')}</ol>`;
 }
 function actionsHTML(m, isLast) {
   const meta = [m.ms ? (m.ms / 1000).toFixed(1) + ' sn' : '', m.stopped ? 'durduruldu' : ''].filter(Boolean).join(' · ');
-  return `<div class="actions"><button class="icon-btn" data-act="copy" aria-label="Cevabı kopyala" title="Kopyala">${I('copy', 'icon-sm')}</button>` +
+  const copyBtn = canRenderAssistant(m) ? `<button class="icon-btn" data-act="copy" aria-label="Cevabı kopyala" title="Kopyala">${I('copy', 'icon-sm')}</button>` : '';
+  return `<div class="actions">${copyBtn}` +
     (isLast ? `<button class="icon-btn" data-act="redo" aria-label="Cevabı yeniden oluştur" title="Yeniden oluştur">${I('redo', 'icon-sm')}</button>` : '') +
     (meta ? `<span class="meta">${meta}</span>` : '') + '</div>';
 }
 function botBody(m, id) {
-  CITE = { list: m.sources || [], id };
+  if (!canRenderAssistant(m)) return `<div class="md"><p class="hint">${esc(HIDDEN_LEGACY_MSG)}</p></div>`;
+  CITE = { list: m.citationsChecked ? m.sources : [], id };
   EMK = typeof m.emergency === 'string' ? m.emergency : 'acil';
   const banner = m.emergency && !EMERGENCY_RE.test((m.content || '').trim().replace(/\*/g, '')) ? emergencyHTML() : '';
   return banner + `<div class="md">${md(m.content || '')}</div>`;
@@ -225,7 +280,7 @@ function renderThread() {
   $('topTitle').textContent = c ? c.title : 'Yeni sohbet';
   document.title = (c ? c.title + ' · ' : '') + 'Halk Sağlığı Asistanı';
   if (!c || !c.messages.length) { $('thread').innerHTML = welcomeHTML(); updateScroll(); return; }
-  const lastBot = c.messages.map(m => m.role).lastIndexOf('assistant');
+  const lastBot = c.messages.length - 1;
   $('thread').innerHTML = c.messages.map((m, i) => m.role === 'user' ? userHTML(m) : botHTML(m, i, i === lastBot)).join('');
   scrollBottom(false);
 }
@@ -234,14 +289,22 @@ $('thread').addEventListener('click', (e) => {
   const act = e.target.closest('[data-act]'); if (!act) return;
   const c = current(); const wrap = act.closest('.msg-bot'); const m = c && c.messages[+wrap.dataset.i]; if (!m) return;
   if (act.dataset.act === 'copy') {
+    if (!canRenderAssistant(m)) { toast('Gizli eski yanıt kopyalanamaz', true); return; }
     navigator.clipboard.writeText(m.content).then(() => toast('Panoya kopyalandı'), () => toast('Kopyalanamadı', true));
   } else if (act.dataset.act === 'redo' && !busy) {
-    c.messages.splice(+wrap.dataset.i, 1); save(); renderThread(); generate(c);
+    const i = +wrap.dataset.i;
+    if (i !== c.messages.length - 1 || c.messages[i - 1]?.role !== 'user') return;
+    if (activeFilters.version && c.messages[i - 1].attachments?.length) {
+      toast('Ekli soruyu yinelemek için önce filtreleri kaldırın.', true); return;
+    }
+    c.messages.splice(i, 1);
+    c.messages[i - 1].filters = activeFilters.version ? activeFilters : undefined;
+    save(); renderThread(); generate(c);
   }
 });
 function newChat() {
   if (busy) stop();
-  currentId = null; pending = []; renderAtts(); renderThread(); renderHistory(); closeSide(); $('q').focus();
+  currentId = null; pending = []; setFilters({}); renderAtts(); renderThread(); renderHistory(); closeSide(); $('q').focus();
 }
 $('newChat').addEventListener('click', newChat);
 
@@ -252,10 +315,12 @@ async function submit(text) {
   const ready = pending.filter(p => p.id);
   if (busy || (!text && !ready.length)) return;
   if (pending.some(p => p.loading)) { toast('Dosyalar yükleniyor, lütfen bekleyin', true); return; }
+  if (ready.length && activeFilters.version) { toast('Eki veya kaynak filtrelerini kaldırın.', true); return; }
   let c = current();
   if (!c) { c = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), title: '', messages: [], updated: Date.now() }; chats.unshift(c); currentId = c.id; }
   if (!c.title) c.title = (text || ready[0].name).slice(0, 60);
-  c.messages.push({ role: 'user', content: text, attachments: ready.map(p => p.id), files: ready.map(p => ({ name: p.name, kind: p.kind })) });
+  c.messages.push({ role: 'user', content: text, filters: activeFilters.version ? activeFilters : undefined,
+    attachments: ready.map(p => p.id), files: ready.map(p => ({ name: p.name, kind: p.kind })) });
   c.updated = Date.now(); chats = [c, ...chats.filter(x => x.id !== c.id)]; save();
   $('q').value = ''; autosize(); pending = []; renderAtts();
   renderThread(); renderHistory();
@@ -274,15 +339,23 @@ async function generate(c) {
   const phase = (t) => { const p = wrap.querySelector('[data-phase]'); if (p) p.textContent = t; };
   timer = setInterval(() => { const el = wrap.querySelector('[data-elapsed]'); if (el) el.textContent = '· ' + Math.round((performance.now() - t0) / 1000) + ' sn'; }, 1000);
   setBusy(true); controller = new AbortController(); announce('Cevap hazırlanıyor');
-  let failed = null, raf = 0;
+  const epoch = sessionEpoch;
+  let failed = null, raf = 0, mismatch = false;
   const paint = () => { raf = 0; const stick = nearBottom(); body.innerHTML = withCaret(botBody(m, 'live')); if (stick) scrollBottom(false); };
   try {
+    const filters = c.messages[c.messages.length - 1].filters;
+    let start = c.messages.length - 1;
+    // Filtre değiştiğinde önceki kapsamdaki konuşmayı yeni soruya katma.
+    if (!filters) {
+      while (start > 1 && !c.messages[start - 2].filters && c.messages[start - 2].role === 'user') start -= 2;
+    }
     const r = await fetch('/api/chat', {
       method: 'POST', headers: { 'Content-Type': 'application/json', 'X-HS': '1' }, signal: controller.signal,
-      body: JSON.stringify({ messages: c.messages.map(({ role, content, attachments }) => ({ role, content, attachments: attachments || [] })) }),
+      body: JSON.stringify({ filters, messages: c.messages.slice(start).filter(x => x.role === 'user' || canRenderAssistant(x)).map(({ role, content, attachments }) => ({ role, content, attachments: attachments || [] })) }),
     });
     if (!r.ok) {
       let d = {}; try { d = await r.json(); } catch { /* boş */ }
+      if (r.status === 401 || r.status === 403) mismatch = true;
       const e = new Error(d.error || 'Cevap alınamadı'); e.data = d; throw e;
     }
     const reader = r.body.getReader(), dec = new TextDecoder(); let buf = '';
@@ -294,11 +367,18 @@ async function generate(c) {
         let p;
         try { p = JSON.parse(l); } catch { continue; }
         if (p.sources && !p.done) {
-          m.sources = p.sources; m.mode = p.mode; m.emergency = p.emergency || false;
-          phase(p.sources.length ? `${p.sources.length} kaynakta bilgi bulundu, cevap yazılıyor`
+          m.mode = p.mode; m.emergency = p.emergency || false;
+          phase(p.candidate_count ? 'İlgili belgeler bulundu, cevap yazılıyor'
             : p.mode === 'genel' ? 'Kurum dokümanlarında bulunamadı, genel bilgiyle yazılıyor' : 'Cevap yazılıyor');
         }
         if (p.phase === 'queue') phase('Sırada bekleniyor…');
+        if (p.audience) {
+          // Başka sekmede giriş/çıkış yapıldıysa yanıt bu görünümün rolüne ait değildir: gösterme, saklama.
+          if (p.audience !== (isAdminUser() ? 'admin-v1' : 'public-v1') || (m.audience && m.audience !== p.audience)) {
+            mismatch = true; throw new Error('Oturum başka bir sekmede değişti. Sorunuzu yeniden gönderin.');
+          }
+          m.audience = p.audience;
+        }
         if (p.t) { m.content += p.t; if (!raf) raf = requestAnimationFrame(paint); }
         if (p.replace !== undefined) { m.content = p.replace; if (!raf) raf = requestAnimationFrame(paint); }
         if (p.phase === 'verifying') {
@@ -306,7 +386,11 @@ async function generate(c) {
           announce('Cevap yazıldı, kaynaklarla doğrulanıyor');
         }
         if (p.error) throw new Error(p.error);
-        if (p.done) { m.verifying = false; m.verify = p.verify; if (p.sources_final) m.sources = p.sources_final; }
+        if (p.done) {
+          m.verifying = false; m.verify = p.verify; if (!p.audience) m.audience = '';
+          m.sources = (p.sources_final || []).filter(x => m.content.includes(`[Kaynak: ${x.name}]`)).map(x => ({name: x.name}));
+          m.citationsChecked = true;
+        }
       }
     }
   } catch (err) {
@@ -314,6 +398,8 @@ async function generate(c) {
     else failed = err;
   }
   cancelAnimationFrame(raf); clearInterval(timer); setBusy(false); controller = null; m.verifying = false;
+  if (epoch !== sessionEpoch) return; // kimlik değişti: yanıt ne gösterilir ne saklanır
+  if (mismatch) { m.content = ''; m.audience = ''; if (await syncSession() || epoch !== sessionEpoch) return; }
   if (failed && !m.content) {
     const d = failed.data || {};
     body.innerHTML = `<div class="err-box" role="alert"><strong>Cevap alınamadı.</strong> ${esc(failed.message)}
@@ -338,6 +424,7 @@ async function generate(c) {
 function stop() { if (controller) controller.abort(); }
 function setBusy(b) {
   busy = b; const s = $('send');
+  $('filterBtn').disabled = $('clearFilters').disabled = $('docsBtn').disabled = b;
   s.classList.toggle('stop', b); s.setAttribute('aria-label', b ? 'Durdur' : 'Gönder');
   s.innerHTML = b ? I('stop') : I('up');
   s.disabled = !b && !$('q').value.trim() && !pending.some(p => p.id);
@@ -375,6 +462,7 @@ $('atts').addEventListener('click', (e) => {
 });
 function canAttach() { return !!me.user || !!me.features.guest_attachments; }
 $('attachBtn').addEventListener('click', () => {
+  if (activeFilters.version) { toast('Ek yüklemek için kaynak filtresini kaldırın.', true); return; }
   if (!canAttach()) { openLogin('Dosya ve fotoğraf eklemek için giriş yapın.'); return; }
   $('fileIn').click();
 });
@@ -382,6 +470,7 @@ $('fileIn').addEventListener('change', (e) => { addFiles([...e.target.files]); e
 const IMG_EXT = ['.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif', '.gif', '.bmp', '.tif', '.tiff'];
 async function addFiles(files) {
   if (!files.length) return;
+  if (activeFilters.version) { toast('Ek yüklemek için kaynak filtresini kaldırın.', true); return; }
   if (!canAttach()) { openLogin('Dosya ve fotoğraf eklemek için giriş yapın.'); return; }
   for (const f of files.slice(0, 5)) {
     const name = f.name || 'yapistirilan-gorsel.png';
@@ -425,21 +514,91 @@ document.querySelectorAll('dialog').forEach(d => {
   d.querySelectorAll('[data-close]').forEach(b => b.addEventListener('click', () => d.close()));
   d.addEventListener('cancel', (e) => { if (d.dataset.locked) e.preventDefault(); });
 });
-$('docsBtn').addEventListener('click', () => { closeSide(); loadDocs(); $('docsDlg').showModal(); });
+/* ---------- Bilgi kaynakları ---------- */
+let activeFilters = {}, options = null, docsRequest = 0;
+const fields = {theme: $('filterTheme'), category: $('filterCategory'), source: $('filterSource')};
+function filterText(f) { return [f.theme, f.category, f.source].filter(Boolean).join(' · '); }
+function setFilters(filters) {
+  activeFilters = filters;
+  const text = filterText(filters);
+  $('filterSummary').textContent = text || 'Tüm kaynaklar';
+  $('filterSummary').title = text;
+  $('clearFilters').hidden = !text;
+  $('filterBtn').textContent = text ? 'Filtreleri düzenle' : 'Kaynak seç';
+}
+function openFilters() {
+  closeSide(); loadDocs(); $('docsDlg').showModal();
+}
+$('docsBtn').addEventListener('click', openFilters);
+$('filterBtn').addEventListener('click', openFilters);
+$('clearFilters').addEventListener('click', () => setFilters({}));
+$('resetFilters').addEventListener('click', () => { setFilters({}); $('docsDlg').close(); });
+$('filterForm').addEventListener('submit', e => {
+  e.preventDefault();
+  if (!options || $('applyFilters').disabled) return;
+  const selected = {};
+  for (const [key, select] of Object.entries(fields)) if (select.value) selected[key] = select.value;
+  if (Object.keys(selected).length) selected.version = options.version;
+  setFilters(selected); $('docsDlg').close(); q.focus();
+});
 
-/* ---------- Bilgi kaynakları (yalnızca adlar) ---------- */
-const TYPE_NAMES = { pdf: 'PDF', docx: 'Word', doc: 'Word', xlsx: 'Excel', xlsm: 'Excel', csv: 'CSV', pptx: 'Sunum', html: 'Web', htm: 'Web', txt: 'Metin', md: 'Metin', rtf: 'RTF', odt: 'ODT' };
 async function loadDocs() {
+  const request = ++docsRequest;
+  options = null;
+  $('applyFilters').disabled = true;
+  $('docList').replaceChildren();
+  $('filterStatus').textContent = 'Kaynaklar yükleniyor…';
+  for (const select of Object.values(fields)) {
+    select.replaceChildren(new Option('Tümü', '')); select.disabled = true;
+  }
   try {
     const d = await api('/api/docs');
+    if (request !== docsRequest) return;
     $('docCount').textContent = d.docs.length;
-    const eskiToplam = docTotal; docTotal = d.docs.length;
-    if (eskiToplam !== docTotal && document.querySelector('.welcome')) $('thread').innerHTML = welcomeHTML();
-    $('docList').innerHTML = d.docs.length ? d.docs.map(x => `<li><span class="type">${esc(TYPE_NAMES[x.type] || x.type)}</span>
-      <span class="name">${esc(x.name)}</span><span class="meta">${[Number.isFinite(+x.pages) && +x.pages > 0 ? Number(x.pages) + ' sayfa' : '', x.added ? new Date(x.added * 1000).toLocaleDateString('tr-TR') : ''].filter(Boolean).join(' · ')}</span></li>`).join('')
-      : '<li><span class="name">Henüz doküman eklenmedi. Asistan şimdilik genel bilgisiyle cevap veriyor.</span></li>';
-  } catch { $('docList').innerHTML = '<li><span class="name">Liste yüklenemedi.</span></li>'; }
+    const oldTotal = docTotal; docTotal = d.docs.length;
+    if (oldTotal !== docTotal && document.querySelector('.welcome')) $('thread').innerHTML = welcomeHTML();
+    for (const doc of d.docs) {
+      const li = document.createElement('li');
+      li.textContent = doc.name; $('docList').append(li);
+    }
+    for (const x of d.excluded || []) {
+      const li = document.createElement('li');
+      li.textContent = `${x.name}: kullanılmıyor (${x.reason})`; $('docList').append(li);
+    }
+    options = d.filters;
+    const notes = [];
+    const stale = activeFilters.version && activeFilters.version !== options.version;
+    if (stale) notes.push('Kaynaklar değişti. Seçimi yenileyin veya filtreleri kaldırın.');
+    if (options.state === 'unconfigured') notes.push('Onaylı kaynak dizini yapılandırılmadı.');
+    if (options.state === 'missing') notes.push('Ana kaynak dizini bulunamadı.');
+    if (options.state === 'invalid') notes.push('Ana kaynak dizini okunamadı.');
+    if (options.excluded) notes.push('Onayı, sürümü veya dosya özeti geçerli olmayan belgeler kullanılmaz.');
+    if (!docTotal) notes.push('Kullanılabilir onaylı belge yok. Kaynak filtreleri kullanılamıyor.');
+    else {
+      if (!options.themes.length) notes.push('Güvenilir tema bilgisi yok.');
+      if (!options.categories.length) notes.push('Güvenilir kategori bilgisi yok.');
+      if (options.state === 'ok' && options.partial) notes.push('Eksik bilgisi olan belgeler ilgili filtrede yer almaz.');
+      notes.push(!isAdminUser() ? 'Filtreler onaylı kaynak adlarını listeler; belge içeriği aranmaz.'
+        : 'Filtreli soruda yalnızca seçili kaynaklar kullanılır. Önceki mesajlar ve ekler kapsam dışıdır.');
+    }
+    $('filterStatus').textContent = notes.join('\n');
+    for (const [key, values] of Object.entries({theme: options.themes, category: options.categories, source: options.sources})) {
+      const select = fields[key];
+      for (const value of values) select.add(new Option(value, value));
+      if (!stale && activeFilters[key]) select.value = activeFilters[key];
+      select.disabled = !values.length;
+    }
+    $('applyFilters').disabled = !docTotal || !!stale || !activeFilters.version;
+  } catch {
+    if (request !== docsRequest) return;
+    options = null; docTotal = null; $('docCount').textContent = '—';
+    if (document.querySelector('.welcome')) $('thread').innerHTML = welcomeHTML();
+    $('filterStatus').textContent = 'Kaynaklar yüklenemedi. Mevcut filtreler korunuyor. Yeniden açarak deneyin.';
+  }
 }
+$('filterForm').addEventListener('change', () => {
+  $('applyFilters').disabled = !options || !Object.values(fields).some(select => select.value);
+});
 
 /* ---------- Hesap ve giriş ---------- */
 function renderAccount() {
@@ -459,8 +618,10 @@ function renderAccount() {
   $('topActions').innerHTML = u.role === 'admin' ? `<a class="btn btn-ghost" href="/admin">${I('panel', 'icon-sm')}Yönetim paneli</a>` : '';
 }
 async function logout() {
+  if (busy) stop();
+  sessionEpoch++; chats = []; currentId = null; chatsOwner = null;
   try { await api('/api/auth/logout', { method: 'POST', body: {} }); } catch { /* yine de çık */ }
-  me.user = null; await loadMe(); loadChats(); renderAll(); toast('Çıkış yapıldı');
+  me.user = null; await loadMe(); loadChats(); renderAll(); loadDocs(); toast('Çıkış yapıldı');
 }
 function openLogin(reason, state = { step: 'choose' }) {
   const dlg = $('loginDlg');
@@ -523,7 +684,7 @@ function renderLogin(state) {
   } else if (g) g.focus();
 }
 async function afterLogin() {
-  await loadMe(); loadChats(); renderAll();
+  await loadMe(); loadChats(); renderAll(); loadDocs();
   $('loginDlg').dataset.locked = ''; if ($('loginDlg').open) $('loginDlg').close();
   toast('Giriş yapıldı'); announce('Giriş yapıldı'); q.focus();
 }
@@ -540,6 +701,17 @@ function toast(msg, err) {
 async function loadMe() {
   try { me = await api('/api/me'); } catch { me = { user: null, features: { guest: true }, attach_types: [] }; }
 }
+// Başka sekmede giriş, çıkış veya rol değişimi olduysa bellekteki sohbetleri bırakıp görünümü yenile.
+async function syncSession() {
+  const id = (v) => v.user ? [v.user.email, v.user.role, v.user.must_change].join('|') : '';
+  let next;
+  try { next = await api('/api/me'); } catch { return false; }
+  if (id(next) === id(me)) return false;
+  me = next; pending = []; loadChats(); renderAtts(); renderAll(); loadDocs();
+  toast('Oturum değişti; görünüm yenilendi');
+  return true;
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') syncSession(); });
 function renderAll() { renderAccount(); renderHistory(); renderThread(); setBusy(false); }
 const LOGIN_ERRORS = {
   dogrulanamadi: 'Google girişi doğrulanamadı. Lütfen tekrar deneyin.',

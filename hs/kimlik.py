@@ -66,7 +66,7 @@ def session_user(token):
                 (th,))
     if not row:
         return None
-    if row["expires"] < time.time():
+    if row["expires"] <= time.time():
         vt.ex("DELETE FROM sessions WHERE token_hash=?", (th,))
         return None
     return dict(row)

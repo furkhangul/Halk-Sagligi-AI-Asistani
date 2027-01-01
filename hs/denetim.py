@@ -56,7 +56,8 @@ EMERGENCY_NOTES = {
 }
 
 # ---------------------------------------------------------------- Kaynak kontrolü
-CITE_RE = re.compile(r"\[Kaynak:\s*([^\],]+?)\s*(?:,\s*([^\]]*))?\]")
+CITE_RE = re.compile(r"\[\s*kaynak(?:\s*[^\]:\[]{0,20})?:\s*([^\],\r\n]+?)\s*(?:,\s*([^\]]*))?\]", re.I)
+_STRICT_CITE_RE = re.compile(r"\[Kaynak:\s*[^\],\r\n]+?\s*(?:,\s*[^\]\r\n]*)?\]")
 
 
 def check_citations(answer, allowed_names):
@@ -66,6 +67,8 @@ def check_citations(answer, allowed_names):
         name = m.group(1).strip().lower()
         if name not in allowed and name not in allowed_base:
             issues.append("Cevapta verilmemiş bir kaynak gösterildi: %s" % m.group(1).strip())
+        elif not _STRICT_CITE_RE.fullmatch(m.group(0)):
+            issues.append("Geçersiz kaynak etiketi biçimi kullanıldı: %s" % m.group(1).strip())
     return issues
 
 
