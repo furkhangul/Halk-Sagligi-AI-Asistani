@@ -11,6 +11,7 @@ import tempfile
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -31,7 +32,11 @@ class SunucuTest(unittest.TestCase):
         vt._settings_cache.clear()
         vt.init()
         rag.INDEX.clear()
-        rag.INDEX["gizli_rehber.pdf"] = {"hash": "x", "config": "x", "warning": None, "size": 10, "added": 0,
+        # Dosya diskte ve güncel; kullanıcıdan gizlenmesinin tek nedeni geçerli onayının olmamasıdır.
+        path = os.path.join(ayarlar.DOCS_DIR, "gizli_rehber.pdf")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("GİZLİ İÇERİK 123")
+        rag.INDEX["gizli_rehber.pdf"] = {"hash": rag.file_hash(path), "_stamp": rag._stamp(path), "config": "x", "warning": None, "size": 10, "added": 0,
                                          "pages": 1, "chunks": [{"loc": "s. 1", "text": "GİZLİ İÇERİK 123",
                                                                  "tokens": 5, "vec": [0.0] * 4}]}
         rag.refresh_search()
@@ -104,11 +109,15 @@ class SunucuTest(unittest.TestCase):
         self.assertEqual(st, 403)
 
     def test_04_public_docs_have_no_content(self):
-        st, body, _ = self.req("GET", "/api/docs", csrf=False)
+        with patch.dict(os.environ, {"HS_KAYNAK_DIZINI": ""}):
+            st, body, _ = self.req("GET", "/api/docs", csrf=False)
         self.assertEqual(st, 200)
-        self.assertEqual(body["docs"][0]["name"], "gizli_rehber.pdf")
-        self.assertNotIn("GİZLİ İÇERİK", json.dumps(body, ensure_ascii=False))
-        self.assertNotIn("chunks", body["docs"][0])
+        # Onaylı dizin yokken belge adı da gösterilmez (onaylı belgenin listelenmesi: test_sohbet_filtre).
+        self.assertEqual(body["docs"], [])
+        self.assertEqual(body["filters"]["state"], "unconfigured")
+        self.assertTrue(body["filters"]["excluded"])
+        for secret in ("GİZLİ İÇERİK", "gizli_rehber", "chunks"):
+            self.assertNotIn(secret, json.dumps(body, ensure_ascii=False))
 
     def test_05_admin_endpoints_need_login(self):
         for path in ("/api/admin/status", "/api/admin/doc?name=gizli_rehber.pdf", "/api/admin/stats",

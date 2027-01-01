@@ -6,9 +6,9 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections import OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 
-from . import ayarlar, denetim, guvenlik, llm, rag, tokenlar
+from . import ayarlar, denetim, guvenlik, kaynak_filtre, llm, rag, tokenlar
 from .okuyucular import SUPPORTED
 
 IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".gif", ".bmp", ".tif", ".tiff")
@@ -239,7 +239,7 @@ def source_labels(hits):
     for rel in sorted(grouped):
         name = os.path.basename(rel)
         locs = [l for l in grouped[rel] if l]
-        pages = [l[3:] for l in locs if l.startswith("s. ")]
+        pages = [l[3:] for l in locs if re.fullmatch(r"s\. [0-9]+", l)]
         if pages and len(pages) == len(locs):
             labels.append({"name": name, "where": "s. " + ", ".join(sorted(pages, key=int))})
         else:
@@ -267,12 +267,30 @@ def is_identity_question(text):
     return len(t) <= 160 and bool(IDENTITY_RE.search(t))
 
 
-def prepare(raw_history, owner, allow_attachments):
-    """Modele gidecek mesajları hazırlar. Dönüş sözlüğü:
+def prepare(raw_history, owner, allow_attachments, filters=None):
+    """YALNIZ YÖNETİCİ: modele gidecek mesajları hazırlar. Normal kullanıcı için prepare_public kullanılır.
+    Dönüş sözlüğü:
     messages, sources, mode ('dokuman'|'genel'|'yok'|'ek'), hits, emergency, extra_texts, fixed_answer"""
     hist = clean_history(raw_history)
     question = hist[-1]["content"].strip()
     strict = ayarlar.get("strict_mode")
+    snapshot = rag.SEARCH
+    allowed = version = None
+    if filters is not None and filters != {}:
+        directory = rag.catalog(snapshot)
+        try:
+            allowed = directory.select(filters)
+        except kaynak_filtre.FilterError as e:
+            raise ChatError(str(e), e.status) from e
+        version = directory.version
+        # Önceki yanıtlar ve sohbet ekleri seçilen belgelerin dışından bilgi taşıyabilir.
+        hist = hist[-1:]
+        strict = True
+        if hist[-1]["attachments"]:
+            raise ChatError("Kaynak filtresiyle ek kullanılamaz. Eki veya filtreleri kaldırın.")
+    else:
+        # Eski istemcinin, başka yetkiyle üretilmiş olabilecek yanıtlarını modele geri verme.
+        hist = [m for m in hist if m["role"] == "user"]
 
     # Ekler: son mesajdakiler her zaman, önceki mesajlardakiler bütçe kalırsa
     att_per_msg = []
@@ -296,10 +314,19 @@ def prepare(raw_history, owner, allow_attachments):
         queries.append((users[-2][-400:] + "\n" + q_search)[:MAX_SEARCH_QUERY_CHARS])
     for t in extra_texts:  # eklenen dokümanla ilgili kurum dokümanı da aranır
         queries.append((q_search + "\n" + t[:600]).strip()[:MAX_SEARCH_QUERY_CHARS])
-    hits = rag.search(queries) if (rag.has_docs() and queries) else []
+    hits = rag.search(queries, allowed=allowed, snapshot=snapshot) if queries else []
 
     emergency = denetim.emergency_kind(question) or False
     system = ayarlar.system_prompt() + (STRICT_ADDENDUM if strict else "")
+    if version and rag.catalog().version != version:
+        raise ChatError(kaynak_filtre.CHANGED, 409)
+    if version and not hits:
+        message = ("Bu filtrelerle eşleşen belge yok." if not allowed
+                   else "Seçili kaynaklarda soruyla ilgili yeterli bilgi bulunamadı.")
+        prefix = STRICT_EMERGENCY_PREFIX.get(emergency, "")
+        return {"messages": None, "sources": [], "mode": "filtre_bos", "hits": [], "emergency": emergency,
+                "extra_texts": [], "fixed_answer": (prefix + "\n\n" if prefix else "") + message,
+                "fixed_status": "filtered"}
 
     if not emergency and not last_atts and is_identity_question(question):
         return {"messages": None, "sources": [], "mode": "kimlik", "hits": [], "emergency": False,
@@ -382,15 +409,134 @@ def prepare(raw_history, owner, allow_attachments):
         older.insert(0, {"role": m["role"], "content": text})
     messages = [{"role": "system", "content": system}] + older + [last]
     return {"messages": messages, "sources": source_labels(hits_used), "mode": mode, "hits": hits_used,
+            "selected_docs": {rel: snapshot["files"][rel] for _, rel, _, _ in hits_used},
+            "filter_version": version,
             "emergency": emergency, "extra_texts": extra_texts, "fixed_answer": None,
             "has_images": bool(images), "model": model}
 
 
+_ANY_TAG = re.compile(r"[ \t]?\[\s*kaynak(?:\s*[^\]:\[]{0,20})?:([^\]]*)\]", re.I)
+_STRICT_TAG = re.compile(r"[ \t]?\[Kaynak:\s*([^\]\r\n]*)\]", re.I)
+_UNCLOSED_TAG = re.compile(r"[ \t]?\[\s*kaynak(?:\s*[^\]:\[]{0,20})?:[^\]]*$", re.I)
+
+
+PUBLIC_NAME_LIMIT = 50
+PUBLIC_NOTE = ("Kurum belgelerinin içeriği gizlidir. Sorunuz bu belgelerde aranmadı ve yapay zekâ yanıtı üretilmedi.")
+_NO_SOURCE = {
+    "unconfigured": "Onaylı kaynak dizini henüz ayarlanmadı.",
+    "missing": "Onaylı kaynak dizini bulunamadı.",
+    "invalid": "Onaylı kaynak dizini okunamadı.",
+}
+
+
+def prepare_public(raw_history, allow_attachments, filters=None):
+    """Normal kullanıcının yanıtı: arama, belge metni ve model kullanılmaz.
+
+    Kullanıcı modele koşul yazdırabildiği için atıfın varlığı, eşleşme sonucu ve süre bile gizli metin
+    hakkında bilgi verir. Bu nedenle yanıt yalnızca sorunun kendisine (acil/kimlik) ve onaylı dizindeki
+    adlara bağlıdır; belge içeriğine hiçbir yoldan bağlı değildir.
+    """
+    last = clean_history(raw_history)[-1]
+    question = last["content"].strip()
+    if last["attachments"] and not allow_attachments:
+        raise ChatError("Dosya eklemek için giriş yapın", 403)
+    directory = rag.catalog()
+    selected = None
+    if filters is not None and filters != {}:
+        try:
+            selected = directory.select(filters)
+        except kaynak_filtre.FilterError as e:
+            raise ChatError(str(e), e.status) from e
+        if last["attachments"]:
+            raise ChatError("Kaynak filtresiyle ek kullanılamaz. Eki veya filtreleri kaldırın.")
+    emergency = denetim.emergency_kind(question) or False
+    if not emergency and selected is None and not last["attachments"] and is_identity_question(question):
+        return {"answer": IDENTITY_ANSWER, "status": "identity", "mode": "kimlik", "emergency": False}
+
+    status = "restricted"
+    if not directory.items:
+        text = PUBLIC_NOTE + " " + _NO_SOURCE.get(directory.options["state"], "Şu anda onaylı kaynak bulunmuyor.")
+    elif selected is None:
+        text = PUBLIC_NOTE + " Onaylı kaynakların adlarını “Kaynak seç” bölümünde görebilirsiniz."
+    elif not selected:
+        text, status = "Bu filtrelerle eşleşen belge yok.", "filtered"
+    else:
+        names = [n for n in sorted(directory.items[rel][0] for rel in selected)
+                 if not re.search(r"[\[\]\\/]", n) and not guvenlik.has_ctrl(n)]
+        text = PUBLIC_NOTE + " Seçtiğiniz filtrelerle eşleşen onaylı kaynaklar:\n\n"
+        text += "\n".join("- " + n for n in names[:PUBLIC_NAME_LIMIT])
+        if len(names) > PUBLIC_NAME_LIMIT:
+            text += "\n\nVe %d belge daha." % (len(names) - PUBLIC_NAME_LIMIT)
+    if last["attachments"]:
+        text += "\n\nEklediğiniz dosya incelenmedi."
+    prefix = STRICT_EMERGENCY_PREFIX.get(emergency, "")
+    return {"answer": (prefix + "\n\n" if prefix else "") + text, "status": status, "mode": "gizli",
+            "emergency": emergency}
+
+
+def sources_current(prep):
+    """Bekleme veya üretim sırasında değişen ya da onayını yitiren kaynakla yanıtı sonuçlandırma."""
+    if not prep["hits"]:
+        return True
+    old = prep["selected_docs"]
+    live = rag.approved_files()
+    if any(live.get(rel) is not old.get(rel) for _, rel, _, _ in prep["hits"]):
+        return False
+    return not prep["filter_version"] or rag.catalog().version == prep["filter_version"]
+
+
+def resolve_citations(answer, sources, hits=None, files=None):
+    """Sadece açık, tek anlamlı etiketleri bağla. Konum varsa aynı belgenin aynı parçasına ait olmalı."""
+    key = kaynak_filtre.canonical
+    names = defaultdict(list)
+    counts = Counter(key(os.path.basename(rel)) for rel in files) if files is not None else None
+    for source in sources:
+        name = key(source["name"])
+        if counts is None or counts[name] == 1:
+            names[name].append(source["name"])
+    locations = defaultdict(set)
+    if hits is not None:
+        for _, rel, loc, _ in hits:
+            if loc and not re.search(r"[\[\]\r\n]", loc):
+                locations[os.path.basename(rel)].add(key(loc.strip()))
+    else:
+        for source in sources:
+            where = source.get("where", "")
+            if where:
+                locations[source["name"]].update(key(p) for p in where.split("; "))
+                if where.startswith("s. "):
+                    locations[source["name"]].update("s. " + p for p in where[3:].split(", "))
+    cited, rejected = set(), False
+
+    def replace(match):
+        nonlocal rejected
+        strict = _STRICT_TAG.fullmatch(match[0])
+        if not strict:
+            rejected = True
+            return ""
+        label = strict[1].strip()
+        candidates = list(names.get(key(label), []))
+        for sep in re.finditer(",", label):
+            loc = key(label[sep.end():].strip())
+            for name in names.get(key(label[:sep.start()].strip()), []):
+                if loc and loc in locations[name]:
+                    candidates.append(name)
+        if len(candidates) != 1 or re.search(r"[\[\]\r\n]", label):
+            rejected = True
+            return ""
+        name = candidates[0]
+        cited.add(name)
+        return (" " if match[0][0].isspace() else "") + "[Kaynak: " + name + "]"
+
+    cleaned = _ANY_TAG.sub(replace, answer)
+    if _UNCLOSED_TAG.search(cleaned):
+        cleaned = _UNCLOSED_TAG.sub("", cleaned)
+        rejected = True
+    return cleaned, [{"name": s["name"]} for s in sources if s["name"] in cited], rejected
+
+
 def cited_sources(answer, sources):
-    """Cevapta atıf yapılan kaynakları döndürür; hiç atıf yoksa hepsini."""
-    low = answer.lower()
-    cited = [s for s in sources if s["name"].lower() in low]
-    return cited or sources
+    return resolve_citations(answer, sources)[1]
 
 
 def strip_bad_citations(answer, allowed):

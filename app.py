@@ -24,7 +24,7 @@ from collections import Counter
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from hs import ayarlar, denetim, eposta, guvenlik, kimlik, llm, rag, sohbet, tokenlar, vt
+from hs import ayarlar, denetim, eposta, guvenlik, kaynak_filtre, kimlik, llm, rag, sohbet, tokenlar, vt
 
 STATIC = ayarlar.STATIC
 STATIC_FILES = {"sohbet.css", "sohbet.js", "admin.css", "admin.js", "ortak.css", "logo.svg", "favicon.svg"}
@@ -105,6 +105,15 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def handle_one_request(self):
+        # HTTP/1.1 aynı Handler'ı tekrar kullanır. Çerez değişmese bile rol, süre
+        # ve oturum iptali her istek için yeniden denetlenmelidir.
+        self.__dict__.pop("_user", None)
+        try:
+            super().handle_one_request()
+        finally:
+            self.__dict__.pop("_user", None)
+
     # ------------------------------------------------------------ yardımcılar
     @property
     def ip(self):
@@ -139,6 +148,36 @@ class Handler(BaseHTTPRequestHandler):
             raise HttpError(401, "Yönetici girişi gerekli")
         if u["must_change"] and not allow_must_change:
             raise HttpError(403, "Önce şifrenizi değiştirin", must_change=True)
+        return u
+
+    def recheck_admin(self, before, allow_must_change=False):
+        """Gövde okunurken geçen sürede oturum, rol veya süre değişmiş olabilir: veritabanından yeniden denetle."""
+        self.__dict__.pop("_user", None)
+        u = self.require_admin(allow_must_change)
+        if u["id"] != before["id"]:
+            raise HttpError(401, "Yönetici oturumu değişti. Yeniden giriş yapın.")
+        return u
+
+    def admin_json(self, allow_must_change=False):
+        """Yetkiyi gövdeden önce ve sonra denetler. Dönüş: (yönetici, gövde)"""
+        u = self.require_admin(allow_must_change)
+        body = self.read_json()
+        return self.recheck_admin(u, allow_must_change), body
+
+    def guest_or_user(self, message, **extra):
+        """Sohbet, ek ve kaynak listesi için ortak erişim kuralı. Dönüş: kullanıcı ya da None (misafir)."""
+        u = self.user()
+        if u and u["role"] == "admin" and u["must_change"]:
+            raise HttpError(403, "Önce şifrenizi değiştirin", must_change=True)
+        if not u and not ayarlar.get("guest_enabled"):
+            raise HttpError(401, message, **extra)
+        return u
+
+    def recheck_user(self, before, message, **extra):
+        self.__dict__.pop("_user", None)
+        u = self.guest_or_user(message, **extra)
+        if (u and u["id"]) != (before and before["id"]):
+            raise HttpError(401, "Oturumunuz değişti. Yeniden giriş yapın.", need_login=True)
         return u
 
     def https(self):
@@ -297,7 +336,10 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, socket.timeout, TimeoutError):
             self.close_connection = True
         except Exception:
-            traceback.print_exc()
+            # Hata metni belge veya model içeriği taşıyabilir: günlüğe yalnızca tür ve kod konumu yazılır.
+            kind, _, tb = sys.exc_info()
+            print("  ! Beklenmeyen hata:", kind.__name__, file=sys.stderr)
+            traceback.print_tb(tb)
             self.close_connection = True
             try:
                 self.json({"error": "Beklenmeyen bir hata oluştu"}, 500)
@@ -342,10 +384,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def public_docs(self):
         # Misafir erişimi kapalıysa kimliği doğrulanmamış kullanıcılar doküman adlarını da göremez.
-        if not self.user() and not ayarlar.get("guest_enabled"):
-            raise HttpError(401, "Giriş yapın")
+        u = self.guest_or_user("Giriş yapın")
         # Kullanıcılar yalnızca doküman adlarını görür; içerik ve dosyanın kendisi admin'e özeldir.
-        self.json({"docs": rag.public_docs()})
+        directory = rag.catalog()
+        out = {"docs": rag.public_docs(directory), "filters": directory.options}
+        if u and u["role"] == "admin":
+            out["excluded"] = [{"name": rel, "reason": kaynak_filtre.REASONS[why]}
+                               for rel, why in directory.excluded.items()]
+        self.json(out)
 
     # ------------------------------------------------------------ giriş
     def set_session(self, user):
@@ -410,25 +456,27 @@ class Handler(BaseHTTPRequestHandler):
         return bool(self.user()) or ayarlar.get("guest_attachments")
 
     def attach(self):
-        if not self.user() and not ayarlar.get("guest_enabled"):
-            raise HttpError(401, "Giriş yapın")
+        u = self.guest_or_user("Giriş yapın")
         if not self.attachments_allowed():
             raise HttpError(403, "Dosya ya da fotoğraf eklemek için giriş yapın", need_login=True)
         if not ATTACH_LIMIT.allow(self.owner()):
             raise HttpError(429, "Çok fazla dosya eklendi. Biraz sonra tekrar deneyin.")
         data = self.read_body(sohbet.MAX_ATTACH_MB * 1024 * 1024)
+        self.recheck_user(u, "Giriş yapın")
+        if not self.attachments_allowed():
+            raise HttpError(403, "Dosya ya da fotoğraf eklemek için giriş yapın", need_login=True)
         self.json(sohbet.add_attachment(self.query().get("name", ""), data, self.owner()))
 
     def chat(self):
-        u = self.user()
-        if not u and not ayarlar.get("guest_enabled"):
-            raise HttpError(401, "Sohbet için giriş yapın", need_login=True)
+        u = self.guest_or_user("Sohbet için giriş yapın", need_login=True)
         limiter, key = (CHAT_USER, "u%d" % u["id"]) if u else (CHAT_GUEST, self.ip_key)
         if not limiter.allow(key):
             extra = {} if u else {"need_login": True}
             raise HttpError(429, "Kısa sürede çok fazla soru soruldu. %d saniye sonra tekrar deneyin."
                             % limiter.retry_after(key), **extra)
         body = self.read_json()
+        u = self.recheck_user(u, "Sohbet için giriş yapın", need_login=True)
+        privileged = bool(u and u["role"] == "admin" and not u["must_change"])
         t0 = time.time()
         owner_key = self.owner()
         max_parallel = 2 if u else 1
@@ -437,7 +485,13 @@ class Handler(BaseHTTPRequestHandler):
                 raise HttpError(429, "Önceki sorunuz hâlâ işleniyor. Lütfen tamamlanmasını bekleyin.")
             _ACTIVE_CHATS[owner_key] += 1
         try:
-            prep = sohbet.prepare(body.get("messages"), owner_key, self.attachments_allowed())
+            if "filters" in body and not isinstance(body["filters"], dict):
+                raise HttpError(400, "Geçersiz kaynak filtresi.")
+            audience = "admin-v1" if privileged else "public-v1"
+            if privileged:
+                prep = sohbet.prepare(body.get("messages"), owner_key, self.attachments_allowed(), body.get("filters"))
+            else:
+                prep = sohbet.prepare_public(body.get("messages"), self.attachments_allowed(), body.get("filters"))
 
             try:
                 self.connection.settimeout(300)
@@ -457,11 +511,36 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
                 self.wfile.flush()
 
-            emit({"sources": prep["sources"], "mode": prep["mode"], "emergency": prep["emergency"]})
+            def log(verify, sources=()):
+                vt.log_event("chat", u["id"] if u else None, mode=prep["mode"], guest=not u,
+                             sources=sorted({s["name"] for s in sources}), verify=verify["status"],
+                             issues=len(verify["issues"]), emergency=prep["emergency"],
+                             ms=int((time.time() - t0) * 1000))
+
+            if not privileged:
+                # Arama ve model hiç çalışmadı: yanıt belge içeriğine bağlı değildir (bkz. prepare_public).
+                verify = {"status": prep["status"], "issues": []}
+                emit({"sources": [], "candidate_count": 0, "mode": prep["mode"], "emergency": prep["emergency"],
+                      "audience": audience})
+                emit({"t": prep["answer"]})
+                emit({"replace": prep["answer"], "verify": verify, "sources_final": [], "audience": audience,
+                      "done": True})
+                log(verify)
+                return
+
+            # Arama sonuçları henüz atıf değildir.
+            emit({"sources": [], "candidate_count": len(prep["sources"]), "mode": prep["mode"],
+                  "emergency": prep["emergency"], "audience": audience})
+            final_sources = []
+
+            def changed():
+                emit({"replace": "Kaynaklar değişti. Filtreleri kontrol edip soruyu yeniden gönderin.",
+                      "sources_final": [], "verify": {"status": "unknown", "issues": []},
+                      "audience": audience, "done": True})
+
             answer, verify = "", None
             if prep["fixed_answer"]:
                 answer = prep["fixed_answer"]
-                emit({"t": answer})
                 verify = {"status": prep.get("fixed_status", "fixed"), "issues": []}
             else:
                 if not LLM_SLOTS.acquire(timeout=1):
@@ -470,7 +549,12 @@ class Handler(BaseHTTPRequestHandler):
                         emit({"error": "Sistem şu anda çok yoğun. Lütfen biraz sonra tekrar deneyin."})
                         return
                 try:
+                    if not sohbet.sources_current(prep):
+                        changed()
+                        return
                     resp = llm.chat_stream(prep["messages"], prep.get("model"))
+                    # Ham model parçalarını yayımlama. Yayımlama kararı yanıt tamamlandığında verilir.
+                    complete = False
                     with resp:  # bağlantı koparsa resp kapanır ve Ollama üretimi keser
                         for line in resp:
                             if not line.strip():
@@ -479,39 +563,51 @@ class Handler(BaseHTTPRequestHandler):
                             tok = part.get("message", {}).get("content", "")
                             if tok:
                                 answer += tok
-                                emit({"t": tok})
                             if part.get("done"):
+                                complete = True
                                 break
-                    # Uydurma kaynak etiketlerini temizle
-                    allowed = [os.path.basename(r) for _, r, _, _ in prep["hits"]]
-                    cleaned = sohbet.strip_bad_citations(answer, allowed)
-                    if cleaned != answer:
-                        answer = cleaned
-                        emit({"replace": answer})
+                    if not complete:
+                        emit({"error": "Yanıt akışı tamamlanmadı. Kaynaklar doğrulanamadı."})
+                        return
+                    answer, final_sources, rejected = sohbet.resolve_citations(
+                        answer, prep["sources"], prep["hits"], rag.approved_files())
+                    if not answer.strip():
+                        answer = "Doğrulanabilir bir yanıt alınamadı. Lütfen soruyu yeniden ifade edin."
+                        rejected = True
                     if prep["mode"] == "dokuman" or (prep["mode"] == "ek" and prep["extra_texts"]):
                         emit({"phase": "verifying"})
                         verify = denetim.verify(answer, prep["hits"], prep["extra_texts"],
                                                 use_llm=ayarlar.get("verify_answers"))
+                        if rejected or (prep["hits"] and not final_sources):
+                            verify["status"] = "warn"
+                            verify["issues"].append("Eşleşmeyen atıf kaldırıldı." if rejected else
+                                                    "Yanıtta doğrulanabilir bir kaynak etiketi yok.")
                     elif prep["mode"] == "ek":
                         verify = {"status": "image", "issues": []}
                     else:
                         verify = {"status": "general", "issues": []}
                 except llm.OllamaError as e:
-                    print("  ! Ollama hatası:", e)
+                    print("  ! Ollama hatası:", str(e).split(":")[0])  # ayrıntı istem metni taşıyabilir
                     emit({"error": "Yapay zekâ servisine şu anda ulaşılamıyor. Lütfen biraz sonra tekrar deneyin."})
                     return
-                except (ValueError, KeyError, OSError) as e:
+                except (ValueError, KeyError, TypeError, AttributeError, OSError) as e:
                     print("  ! Akış hatası:", type(e).__name__)
                     emit({"error": "Yanıt akışı sırasında beklenmeyen bir hata oluştu."})
                     return
                 finally:
                     LLM_SLOTS.release()
-            final_sources = sohbet.cited_sources(answer, prep["sources"]) if prep["sources"] else []
-            emit({"verify": verify, "sources_final": final_sources, "done": True})
-            vt.log_event("chat", u["id"] if u else None, mode=prep["mode"], guest=not u,
-                         sources=sorted({s["name"] for s in final_sources}), verify=verify["status"],
-                         issues=len(verify["issues"]), emergency=prep["emergency"],
-                         ms=int((time.time() - t0) * 1000))
+            if not sohbet.sources_current(prep):
+                changed()
+                return
+            # Uzun süren üretimde oturum, rol veya hesap durumu değişmiş olabilir.
+            fresh = kimlik.session_user(self.session_token())
+            if not fresh or fresh["id"] != u["id"] or fresh["role"] != "admin" or fresh["must_change"]:
+                emit({"error": "Yönetici oturumu değişti. Yeniden giriş yapın."})
+                return
+            emit({"t": answer})
+            emit({"replace": answer, "verify": verify, "sources_final": final_sources,
+                  "audience": audience, "done": True})
+            log(verify, final_sources)
         finally:
             with _ACTIVE_LOCK:
                 _ACTIVE_CHATS[owner_key] -= 1
@@ -548,7 +644,7 @@ class Handler(BaseHTTPRequestHandler):
                   [("Content-Disposition", 'attachment; filename="%s"; filename*=UTF-8\'\'%s' % (ascii_name, fname))])
 
     def admin_upload(self):
-        self.require_admin()
+        u = self.require_admin()
         name = self.query().get("name", "")
         path = rag.safe_doc_path(os.path.basename(name.replace("\\", "/")))
         if not path:
@@ -571,6 +667,7 @@ class Handler(BaseHTTPRequestHandler):
                 os.chmod(tmp_path, 0o600)
             except OSError:
                 pass
+            self.recheck_admin(u)  # yetki gövde okunurken kaybolduysa geçici dosya silinir, belge değişmez
             os.replace(tmp_path, path)
             tmp_path = None
         finally:
@@ -579,13 +676,13 @@ class Handler(BaseHTTPRequestHandler):
                     os.unlink(tmp_path)
                 except OSError:
                     pass
-        vt.log_event("upload", self.user()["id"], name=os.path.basename(path), size=len(data))
+        vt.log_event("upload", u["id"], name=os.path.basename(path), size=len(data))
         rag.request_index()
         self.admin_status()
 
     def admin_delete(self):
-        u = self.require_admin()
-        name = self.read_json().get("name", "")
+        u, b = self.admin_json()
+        name = b.get("name", "")
         path = rag.safe_doc_path(name)
         if not path or not os.path.isfile(path) or os.path.islink(path):
             raise HttpError(404, "Dosya bulunamadı")
@@ -598,8 +695,8 @@ class Handler(BaseHTTPRequestHandler):
         self.admin_status()
 
     def admin_reindex(self):
-        self.require_admin()
-        rag.request_index(force=bool(self.read_json().get("force")))
+        _, b = self.admin_json()
+        rag.request_index(force=bool(b.get("force")))
         self.admin_status()
 
     def admin_stats(self):
@@ -648,8 +745,7 @@ class Handler(BaseHTTPRequestHandler):
         self.json({"users": users})
 
     def admin_user_action(self):
-        admin_u = self.require_admin()
-        b = self.read_json()
+        admin_u, b = self.admin_json()
         uid, action = b.get("id"), b.get("action")
         if not isinstance(uid, int) or isinstance(uid, bool):
             raise HttpError(400, "Geçersiz kullanıcı kimliği")
@@ -685,8 +781,7 @@ class Handler(BaseHTTPRequestHandler):
                    "google_redirect": kimlik.google_redirect_uri(), "tokenizer": tokenlar.available()})
 
     def admin_settings_set(self):
-        self.require_admin()
-        b = self.read_json()
+        u, b = self.admin_json()
         changes = {}
         for k, v in b.items():
             if k in ayarlar.SECRET_KEYS and v in ("", None):
@@ -705,9 +800,10 @@ class Handler(BaseHTTPRequestHandler):
                 raise HttpError(400, "Bu model Ollama'da kurulu değil: %s" % changes[k])
         reindex = any(k in changes and changes[k] != ayarlar.get(k) for k in ("chunk_tokens", "chunk_overlap_tokens"))
         reload = any(k in changes and changes[k] != ayarlar.get(k) for k in ("chat_model", "num_ctx"))
+        self.recheck_admin(u)  # model listesi sorgusu da zaman alabilir
         for k, v in changes.items():
             vt.set_setting(k, v)
-        vt.log_event("settings", self.user()["id"], keys=sorted(changes))
+        vt.log_event("settings", u["id"], keys=sorted(changes))
         if reindex:
             rag.request_index()
         if reload:
@@ -715,10 +811,9 @@ class Handler(BaseHTTPRequestHandler):
         self.admin_settings_get()
 
     def admin_password(self):
-        u = self.require_admin(allow_must_change=True)
+        u, b = self.admin_json(allow_must_change=True)
         if u["must_change"] and not self.direct_local():
             raise HttpError(403, "Varsayılan şifre yalnızca sunucunun bulunduğu bilgisayardan değiştirilebilir.")
-        b = self.read_json()
         kimlik.change_admin_password(u["id"], b.get("current"), b.get("new"))
         # Tüm eski oturumları (mevcut dahil) iptal edip yeni oturum belirteci üret (session rotation)
         kimlik.end_all_sessions(u["id"])
@@ -726,10 +821,10 @@ class Handler(BaseHTTPRequestHandler):
         self.json({"ok": True}, headers=[self.set_session(fresh)])
 
     def admin_test_mail(self):
-        u = self.require_admin()
+        u, b = self.admin_json()
         if not TEST_MAIL_LIMIT.allow(u["id"]):
             raise HttpError(429, "Çok fazla deneme e-postası istendi. Biraz sonra tekrar deneyin.")
-        raw_to = self.read_json().get("to")
+        raw_to = b.get("to")
         to = raw_to.strip() if isinstance(raw_to, str) else ""
         if not guvenlik.valid_email(to):
             raise HttpError(400, "Geçerli bir e-posta adresi girin")

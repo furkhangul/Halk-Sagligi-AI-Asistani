@@ -14,7 +14,7 @@ import time
 from array import array
 from collections import Counter, defaultdict
 
-from . import ayarlar, guvenlik, llm, okuyucular, tokenlar
+from . import ayarlar, guvenlik, kaynak_filtre, llm, okuyucular, tokenlar
 from .okuyucular import READERS, SUPPORTED
 
 try:
@@ -158,7 +158,8 @@ def save_index():
         pass
     with INDEX_LOCK:
         data = {"version": INDEX_VERSION, "files": {
-            rel: dict(d, chunks=[dict(c, vec=_pack(c["vec"])) for c in d["chunks"]])
+            rel: dict({k: v for k, v in d.items() if k != "_stamp"},
+                      chunks=[dict(c, vec=_pack(c["vec"])) for c in d["chunks"]])
             for rel, d in INDEX.items()}}
     tmp = ayarlar.INDEX_FILE + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -187,17 +188,27 @@ def load_index():
         except (OSError, ValueError):
             data = {}
         if data.get("version") == INDEX_VERSION:  # eski biçim: dokümanlar yeniden indekslenir
-            for d in data["files"].values():
+            found = scan_docs()
+            for rel, d in data["files"].items():
+                path = found.get(rel)
+                stamp = _stamp(path) if path else None
+                try:
+                    if not stamp or file_hash(path) != d["hash"] or stamp != _stamp(path):
+                        continue
+                except OSError:
+                    continue
+                d["_stamp"] = stamp
                 for c in d["chunks"]:
                     c["vec"] = _unpack(c["vec"])
-            INDEX.update(data["files"])
+                INDEX[rel] = d
     refresh_search()
 
 
 def refresh_search():
     """Bellekteki arama yapılarını (vektör matrisi + BM25) indeksten yeniden kurar."""
     with INDEX_LOCK:
-        items = [(rel, c) for rel, d in sorted(INDEX.items()) for c in d["chunks"]]
+        files = {rel: d for rel, d in sorted(INDEX.items()) if d["chunks"]}
+        items = [(rel, c) for rel, d in files.items() for c in d["chunks"]]
     meta = [(rel, c["loc"], c["text"]) for rel, c in items]
     vecs = [c["vec"] for _, c in items]
     post, lens = defaultdict(list), []
@@ -208,19 +219,52 @@ def refresh_search():
             post[t].append((i, n))
     mat = np.array(vecs, dtype=np.float32) if (np is not None and vecs) else None
     # Tek atamayla değiştir: arama yapan iş parçacıkları hiçbir zaman yarım bir durum görmez
-    globals()["SEARCH"] = {"meta": meta, "mat": mat, "vecs": vecs, "post": dict(post), "lens": lens,
+    globals()["SEARCH"] = {"files": files, "meta": meta, "mat": mat, "vecs": vecs, "post": dict(post), "lens": lens,
                            "avg": (sum(lens) / len(lens)) if lens else 1.0}
 
 
+def _stamp(path):
+    try:
+        st = os.stat(path, follow_symlinks=False)
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    except OSError:
+        return None
+
+
+def current_files(snapshot):
+    """Silinen veya değişen dosyayı, yeniden indeksleme beklerken de kullanma."""
+    if not snapshot["meta"]:
+        return {}
+    with INDEX_LOCK:
+        files = {rel: d for rel, d in snapshot["files"].items() if INDEX.get(rel) is d}
+    return {rel: d for rel, d in files.items()
+            if d.get("_stamp") and d["_stamp"] == _stamp(os.path.join(ayarlar.DOCS_DIR, rel))}
+
+
+def catalog(snapshot=None):
+    return kaynak_filtre.Catalog(current_files(SEARCH if snapshot is None else snapshot))
+
+
+def approved_files(snapshot=None):
+    """Aramanın tek giriş kapısı: güncel ve onayı, sürümü, dosya özeti geçerli belgeler."""
+    files = current_files(SEARCH if snapshot is None else snapshot)
+    return {rel: files[rel] for rel in kaynak_filtre.Catalog(files).items}
+
+
 def has_docs():
-    return bool(SEARCH["meta"])
+    return bool(approved_files())
 
 
-def _bm25(query, s):
+def _bm25(query, s, indices=None):
     n, post, lens, avg = len(s["meta"]), s["post"], s["lens"], s["avg"]
+    if indices is not None:
+        n = len(indices)
+        avg = sum(lens[i] for i in indices) / n or 1.0
     scores = defaultdict(float)
     for t in set(terms(query)):
         plist = post.get(t)
+        if plist and indices is not None:
+            plist = [(i, tf) for i, tf in plist if i in indices]
         if not plist:
             continue
         idf = math.log(1 + (n - len(plist) + 0.5) / (len(plist) + 0.5))
@@ -229,21 +273,32 @@ def _bm25(query, s):
     return scores
 
 
-def search(queries, k=None):
+def search(queries, k=None, *, allowed=None, snapshot=None):
     """Hibrit arama: anlamsal (bge-m3) + anahtar kelime (BM25), Reciprocal Rank Fusion ile birleşir.
     Dönüş: [(benzerlik, dosya, konum, metin)]"""
-    s = SEARCH
+    s = SEARCH if snapshot is None else snapshot
     meta = s["meta"]
     if not meta:
         return []
+    files = approved_files(s)
+    selected = set(files) if allowed is None else set(files).intersection(allowed)
+    if not selected:
+        return []
+    # Önce kapsamı daralt. İlk 30, BM25, en iyi skor ve eşikler aynı kümede hesaplanır.
+    indices = None
+    if len(selected) != len(s["files"]):
+        indices = {i for i, (rel, _, _) in enumerate(meta) if rel in selected}
+    candidates = range(len(meta)) if indices is None else sorted(indices)
     k = k or ayarlar.get("top_k")
     qv = llm.embed(queries)
     if s["mat"] is not None:
-        sims = (s["mat"] @ np.array(qv, dtype=np.float32).T).max(axis=1).tolist()
+        mat = s["mat"] if indices is None else s["mat"][candidates]
+        scores = (mat @ np.array(qv, dtype=np.float32).T).max(axis=1).tolist()
     else:
-        sims = [max(sum(a * b for a, b in zip(q, v)) for q in qv) for v in s["vecs"]]
-    vec_rank = sorted(range(len(meta)), key=lambda i: sims[i], reverse=True)[:30]
-    kw = _bm25(" ".join(queries), s)
+        scores = [max(sum(a * b for a, b in zip(q, s["vecs"][i])) for q in qv) for i in candidates]
+    sims = scores if indices is None else dict(zip(candidates, scores))
+    vec_rank = sorted(candidates, key=lambda i: sims[i], reverse=True)[:30]
+    kw = _bm25(" ".join(queries), s, indices)
     kw_rank = sorted(kw, key=kw.get, reverse=True)[:30]
     fused = defaultdict(float)
     for r, i in enumerate(vec_rank):
@@ -257,7 +312,8 @@ def search(queries, k=None):
     ok = [i for i in fused if sims[i] >= best - margin
           and (sims[i] >= floor or (i in kw_top and sims[i] >= floor - 0.08))]
     ok.sort(key=lambda i: fused[i], reverse=True)
-    return [(sims[i], meta[i][0], meta[i][1], meta[i][2]) for i in ok[:k]]
+    live = approved_files(s)
+    return [(sims[i], *meta[i]) for i in ok[:k] if meta[i][0] in live]
 
 
 # ---------------------------------------------------------------- İndeksleme
@@ -305,22 +361,30 @@ def build_index(force=False):
             del INDEX[rel]
     todo = []
     for rel, path in found.items():
+        stamp = _stamp(path)
         try:
             hsh = file_hash(path)
         except OSError:
             continue
         d = INDEX.get(rel)
+        if not stamp or stamp != _stamp(path):
+            continue
         if not d or d["hash"] != hsh or d.get("config") != key:
-            todo.append((rel, path, hsh))
+            with INDEX_LOCK:
+                INDEX.pop(rel, None)
+            todo.append((rel, path, hsh, stamp))
+        elif d.get("_stamp") != stamp:
+            with INDEX_LOCK:
+                INDEX[rel] = dict(d, _stamp=stamp)
     STATUS.update(running=bool(todo), done=0, total=len(todo), file="", step="", errors={})
     refresh_search()
-    for n, (rel, path, hsh) in enumerate(todo):
+    for n, (rel, path, hsh, stamp) in enumerate(todo):
         STATUS.update(file=rel, step="okunuyor", done=n)
         print("  İndeksleniyor:", rel)
         segs, warn = read_file(path)
         parts = chunk_segments(segs)
-        entry = {"hash": hsh, "config": key, "warning": warn, "size": os.path.getsize(path),
-                 "added": os.path.getmtime(path), "chunks": []}
+        entry = {"hash": hsh, "config": key, "warning": warn, "size": stamp[2],
+                 "added": stamp[3] / 1e9, "_stamp": stamp, "chunks": []}
         if path.lower().endswith(".pdf") and segs:
             entry["pages"] = int(segs[-1][0][3:])
         if parts:
@@ -342,6 +406,8 @@ def build_index(force=False):
             entry["warning"] = "Dosyada okunabilir metin bulunamadı"
         if entry["warning"]:
             print("  !", rel + ":", entry["warning"])
+        if stamp != _stamp(path):
+            continue
         with INDEX_LOCK:
             INDEX[rel] = entry
         save_index()
@@ -378,12 +444,10 @@ def request_index(force=False):
 
 
 # ---------------------------------------------------------------- Listeleme
-def public_docs():
-    """Kullanıcılara gösterilen liste: yalnızca ad, tür, sayfa sayısı ve eklenme tarihi. İçerik yok."""
-    with INDEX_LOCK:
-        return [{"name": os.path.basename(rel), "type": os.path.splitext(rel)[1].lstrip(".").lower(),
-                 "pages": d.get("pages"), "added": d.get("added")}
-                for rel, d in sorted(INDEX.items()) if d["chunks"]]
+def public_docs(directory=None):
+    """Dizin yolları ve belge içeriği dahil hiçbir ek alan döndürme."""
+    directory = directory or catalog()
+    return [{"name": name} for name, _, _ in directory.items.values()]
 
 
 def admin_docs():

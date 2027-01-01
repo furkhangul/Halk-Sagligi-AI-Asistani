@@ -65,6 +65,11 @@
       <button class="to-bottom" id="toBottom" aria-label="En alta git" hidden>
         <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12l7 7 7-7"/></svg>
       </button>
+      <div class="filter-bar">
+        <button type="button" id="filterBtn" aria-haspopup="dialog" aria-controls="docsDlg">Kaynak seç</button>
+        <span id="filterSummary" aria-live="polite">Tüm kaynaklar</span>
+        <button type="button" id="clearFilters" hidden>Temizle</button>
+      </div>
       <form class="composer" id="form">
         <ul class="atts" id="atts" aria-label="Eklenen dosyalar"></ul>
         <div class="composer-row">
@@ -107,14 +112,26 @@
   <div class="modal-head">
     <div>
       <h2 id="docsTitle">Bilgi kaynakları</h2>
-      <p>Asistan cevaplarını bu kurum dokümanlarına dayandırır.</p>
+      <p>Seçimleri birlikte uygularsanız yalnızca tüm koşulları karşılayan belgeler kullanılır.</p>
     </div>
     <button class="icon-btn" data-close aria-label="Kapat">
       <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
     </button>
   </div>
   <div class="modal-body">
-    <ul class="doc-list" id="docList"></ul>
+    <form id="filterForm">
+      <div class="filter-fields">
+        <label>Alan teması<select class="input" id="filterTheme"></select></label>
+        <label>Kaynak kategorisi<select class="input" id="filterCategory"></select></label>
+        <label>Tek belge<select class="input" id="filterSource"></select></label>
+      </div>
+      <p class="hint" id="filterStatus" role="status"></p>
+      <div class="filter-actions">
+        <button class="btn btn-ghost" type="button" id="resetFilters">Filtreleri kaldır</button>
+        <button class="btn btn-primary" id="applyFilters" type="submit">Uygula</button>
+      </div>
+    </form>
+    <ul class="doc-list" id="docList" aria-label="Tüm belge adları"></ul>
     <p class="hint doc-note">Doküman içerikleri yalnızca yöneticiler tarafından görüntülenebilir ve yönetilebilir.</p>
   </div>
 </dialog>
